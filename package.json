@@ -2,6 +2,14 @@
   "name": "ai-hub",
   "version": "2.0.0",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Siq5005/ai-hub.git"
+  },
+  "homepage": "https://github.com/Siq5005/ai-hub#readme",
+  "bugs": {
+    "url": "https://github.com/Siq5005/ai-hub/issues"
+  },
   "engines": {
     "node": "^22.15.0 || >=23.8.0"
   },
