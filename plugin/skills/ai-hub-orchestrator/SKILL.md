@@ -8,7 +8,7 @@ description: >-
   while syncing real-time runs into the live AI Hub.
 ---
 
-# AI 三家协同编排工作流 v1.7.0 (省额度优先 SOP)
+# AI 三家协同编排工作流 v1.8.0 (省额度优先 SOP)
 
 ## 0. 核心原则：保护氖基米额度，先派外援再动嘴
 

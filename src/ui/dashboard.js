@@ -25,7 +25,9 @@ const state = {
   usageReport: null,
   selectedRunId: null,
   selectedRunDetail: null,
-  expandedContracts: {},
+  contractFilterKind: 'all',
+  contractDetails: {},
+  contractRevisionView: {},
   capabilities: {},
   statusToast: '',
   quickKind: 'dsh_inspect',
@@ -60,7 +62,8 @@ function fmtDuration(ms) {
 
 function fmtNum(n) {
   const num = Number(n) || 0;
-  if (num >= 10000) return `${(num / 1000).toFixed(1)}k`;
+  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
+  if (num >= 10_000) return `${(num / 1_000).toFixed(1)}k`;
   return String(num);
 }
 
@@ -144,6 +147,10 @@ async function callBackend(toolName, args = {}) {
   }
   if (toolName === 'app_clear_history') {
     const r = await fetch('/api/clear', { method: 'POST', headers: authHeaders() });
+    return readBackendResponse(r);
+  }
+  if (toolName === 'app_backfill_usage') {
+    const r = await fetch('/api/usage/backfill', { method: 'POST', headers: authHeaders() });
     return readBackendResponse(r);
   }
   return null;
@@ -459,16 +466,47 @@ async function selectUsageWindow(win) {
   }
 }
 
+function kindMeta(kind) {
+  const map = {
+    contract: { icon: '📜', label: '接口契约' },
+    decision: { icon: '🧭', label: '架构决策' },
+    pitfall: { icon: '🚧', label: '踩坑记录' },
+    guardrail: { icon: '🛡️', label: '机械守卫' },
+  };
+  return map[kind] || map.contract;
+}
+
+async function handleBackfillUsage() {
+  try {
+    const res = await callBackend('app_backfill_usage');
+    if (res?.snapshot?.agents) {
+      state.snapshot = res.snapshot;
+    }
+    if (state.usageWindow === '7d' && res?.usage7d) {
+      state.usageReport = res.usage7d;
+    } else {
+      await selectUsageWindow(state.usageWindow);
+    }
+    const updated = Number(res?.updated || 0);
+    showToast(updated > 0 ? `✅ 已回补 ${updated} 条历史真实 Token 用量` : '历史用量均已同步，无需新增回补');
+    await refreshState();
+  } catch (err) {
+    showToast(`回补失败: ${err.message}`);
+  }
+}
+
 async function toggleContractDetail(id) {
-  if (state.expandedContracts[id]) {
-    delete state.expandedContracts[id];
+  if (state.contractDetails[id]) {
+    delete state.contractDetails[id];
+    delete state.contractRevisionView[id];
     render();
     return;
   }
   try {
     const detail = await callBackend('app_get_contract', { id });
     if (detail?.content !== undefined) {
-      state.expandedContracts[id] = detail.content;
+      state.contractDetails[id] = detail;
+      state.contractRevisionView[id] = detail.revision || 1;
       render();
     }
   } catch (err) {
@@ -536,8 +574,9 @@ function renderUsageCard(snap) {
              </div>`
           : `<div class="empty-state" style="padding:12px 0">当前时间窗口内暂无真实运行记录</div>`
       }
-      <div class="usage-footnote">
-        统计口径：已剔除演示模式记录（${t.demo_runs || 0} 条）· 已上报用量 ${t.usage_reported} 次 / 未上报 ${t.usage_unknown} 次（未知项不估算、不造假）
+      <div class="usage-footnote" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <span>统计口径：已剔除演示模式记录（${t.demo_runs || 0} 条）· 已上报用量 ${t.usage_reported} 次 / 未上报 ${t.usage_unknown} 次（未知项不估算、不造假）</span>
+        <button type="button" class="btn sm" id="btn-backfill-usage">回补历史用量</button>
       </div>
     </div>
   `;
@@ -756,37 +795,82 @@ function renderRuns(snap) {
 }
 
 function renderContracts(snap) {
-  if (!snap.contracts || snap.contracts.length === 0) {
-    return `<div class="card"><div class="empty-state">暂无前后端共享接口契约。氖基米在拆解全栈需求时会自动调用 <code>hub_create_contract</code> 写入这里喵~</div></div>`;
+  const all = snap.contracts || [];
+  if (all.length === 0) {
+    return `<div class="card"><div class="empty-state">暂无前后端共享契约或决策/踩坑记录。氖基米在拆解需求或沉淀守卫时会自动调用 <code>hub_create_contract</code> 写入这里喵~</div></div>`;
   }
-  return snap.contracts
-    .map((c) => {
-      const expanded = state.expandedContracts[c.id];
-      const text = expanded !== undefined ? expanded : (c.content ?? c.preview ?? '');
-      const hasMore = expanded === undefined && c.content === undefined && Number(c.content_length || 0) > String(c.preview || '').length;
-      return `
+  const filters = [
+    ['all', `全部 (${all.length})`],
+    ['contract', '📜 契约'],
+    ['decision', '🧭 决策'],
+    ['pitfall', '🚧 踩坑'],
+    ['guardrail', '🛡️ 守卫'],
+  ];
+  const list = state.contractFilterKind === 'all'
+    ? all
+    : all.filter((c) => (c.kind || 'contract') === state.contractFilterKind);
+
+  const filterBar = `
+    <div class="card" style="padding:10px 12px;margin-bottom:10px">
+      <div class="window-pills" style="flex-wrap:wrap">
+        ${filters.map(([k, label]) => `<button type="button" class="btn sm contract-kind-btn ${state.contractFilterKind === k ? 'primary' : ''}" data-kind="${k}">${label}</button>`).join('')}
+      </div>
+    </div>
+  `;
+
+  if (list.length === 0) {
+    return `${filterBar}<div class="card"><div class="empty-state">该分类下暂无记录</div></div>`;
+  }
+
+  return (
+    filterBar +
+    list
+      .map((c) => {
+        const detail = state.contractDetails[c.id];
+        const km = kindMeta(c.kind || 'contract');
+        const revisions = detail?.revisions || [];
+        const activeRev = state.contractRevisionView[c.id] || detail?.revision || c.revision || 1;
+        const activeRevObj = revisions.find((r) => r.revision === activeRev);
+        const text = detail
+          ? (activeRevObj?.content ?? detail.content ?? '')
+          : (c.content ?? c.preview ?? '');
+        const wsLabel = c.workspace_id ? c.workspace_id.split('/').filter(Boolean).pop() : '';
+        return `
       <div class="card">
         <div class="card-header">
-          <strong>📜 ${esc(c.title)}</strong>
-          <div style="display:flex;align-items:center;gap:6px">
+          <strong>${km.icon} ${esc(c.title)} <span class="version-tag">v${esc(c.revision || 1)}</span></strong>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+            <span class="badge">${esc(km.label)}</span>
             <span class="badge ${esc(c.status)}">${esc(statusLabel(c.status))}</span>
-            ${
-              hasMore || expanded !== undefined
-                ? `<button type="button" class="btn sm btn-toggle-contract" data-contract-id="${esc(c.id)}">${expanded !== undefined ? '收起' : `展开全文 (${c.content_length} 字)`}</button>`
-                : ''
-            }
+            <button type="button" class="btn sm btn-toggle-contract" data-contract-id="${esc(c.id)}">${detail ? '收起' : `展开与版本 (${c.content_length || String(text).length} 字)`}</button>
           </div>
         </div>
         <div class="run-meta">
           <span>ID: ${esc(c.id)}</span>
+          ${wsLabel ? `<span title="${esc(c.workspace_id)}">项目: ${esc(wsLabel)}</span>` : ''}
           <span>更新: ${fmtTime(c.updated_at)}</span>
           ${c.file_path ? `<span>文件: ${esc(c.file_path)}</span>` : ''}
         </div>
+        ${
+          detail && revisions.length > 1
+            ? `<div class="revision-bar">
+                 <span class="muted">历史修订：</span>
+                 ${revisions
+                   .map(
+                     (rev) =>
+                       `<button type="button" class="btn sm btn-select-rev ${rev.revision === activeRev ? 'primary' : ''}" data-contract-id="${esc(c.id)}" data-rev="${rev.revision}">v${rev.revision}${rev.change_note ? ` · ${esc(rev.change_note.slice(0, 18))}` : ''}</button>`
+                   )
+                   .join('')}
+               </div>`
+            : ''
+        }
+        ${activeRevObj?.change_note ? `<div class="usage-footnote" style="margin:4px 0 6px">修订说明：${esc(activeRevObj.change_note)}（${fmtTime(activeRevObj.created_at)}）</div>` : ''}
         <pre class="output-pre">${esc(text)}</pre>
       </div>
     `;
-    })
-    .join('');
+      })
+      .join('')
+  );
 }
 
 function renderSettings(snap) {
@@ -936,6 +1020,22 @@ function bindEvents() {
 
   document.querySelectorAll('.usage-win-btn').forEach((btn) => {
     btn.addEventListener('click', () => selectUsageWindow(btn.dataset.window));
+  });
+
+  document.getElementById('btn-backfill-usage')?.addEventListener('click', handleBackfillUsage);
+
+  document.querySelectorAll('.contract-kind-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.contractFilterKind = btn.dataset.kind;
+      render();
+    });
+  });
+
+  document.querySelectorAll('.btn-select-rev').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.contractRevisionView[btn.dataset.contractId] = Number(btn.dataset.rev);
+      render();
+    });
   });
 
   document.querySelectorAll('.btn-toggle-contract').forEach((btn) => {

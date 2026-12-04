@@ -9,6 +9,7 @@ import { DatabaseSync } from 'node:sqlite';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Readable } from 'node:stream';
+import { zstdCompressSync } from 'node:zlib';
 
 const PLUGIN_ROOT = path.resolve(process.env.AI_HUB_TEST_PLUGIN_ROOT || fileURLToPath(new URL('../build-plugin', import.meta.url)));
 const START_SCRIPT = path.join(PLUGIN_ROOT, 'bin', 'start-server.sh');
@@ -17,6 +18,10 @@ const TMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-hub test-'));
 const SPAWN_LOG = path.join(TMP_DIR, 'cli-invocations');
 const RELEASE_CODEX = path.join(TMP_DIR, 'release-codex');
 const DATA_DIR = path.join(TMP_DIR, 'data');
+const DSH_SESSIONS_DIR = path.join(TMP_DIR, 'dsh-sessions');
+const ANTIGRAVITY_BRAIN_DIR = path.join(TMP_DIR, 'antigravity-brain');
+process.env.AI_HUB_DSH_SESSIONS_DIR = DSH_SESSIONS_DIR;
+process.env.AI_HUB_ANTIGRAVITY_BRAIN_DIR = ANTIGRAVITY_BRAIN_DIR;
 const SECRET_FIXTURES = [
   'sk-' + 'abc123_-'.repeat(4),
   'ghp_' + 'a1'.repeat(15),
@@ -108,10 +113,10 @@ exit 0
   { mode: 0o755 }
 );
 
-function startMcpClient(port) {
+function startMcpClient(port, dataDir = DATA_DIR) {
   const env = { ...process.env, AI_HUB_HTTP_PORT: String(port) };
   for (const key of ['AI_HUB_CODEX_BIN', 'AI_HUB_DSH_BIN', 'AI_HUB_DEMO_MODE', 'AI_HUB_APP_HTML']) delete env[key];
-  const child = spawn('bash', [START_SCRIPT, `--data_dir=${DATA_DIR}`], {
+  const child = spawn('bash', [START_SCRIPT, `--data_dir=${dataDir}`], {
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -161,6 +166,63 @@ function withTestEnv(values, check) {
   }
 }
 
+function writeDshFixture(dir, workdir, session, entries, compressed = true) {
+  const encoded = `--${path.resolve(workdir).replace(/^\/+|\/+$/g, '').replaceAll('/', '-')}--`;
+  const file = path.join(dir, encoded, `session-${session}`, `session.v4.jsonl${compressed ? '.zstd' : ''}`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const jsonl = entries.map((entry) => typeof entry === 'string' ? entry : JSON.stringify(entry)).join('\n');
+  fs.writeFileSync(file, compressed ? zstdCompressSync(Buffer.from(jsonl)) : jsonl);
+  return file;
+}
+
+function dshMessage(time, usage) {
+  return { type: 'assistant/message', time, data: { usage } };
+}
+
+function writeAntigravityFixture(dir, session, entries) {
+  const file = path.join(dir, session, '.system_generated', 'logs', 'transcript.jsonl');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, entries.map((entry) => typeof entry === 'string' ? entry : JSON.stringify(entry)).join('\n'));
+  return file;
+}
+
+function antigravityTurn(time, input_tokens, cache_read_tokens, output_tokens) {
+  return { created_at: new Date(time).toISOString(), input_tokens, cache_read_tokens, output_tokens };
+}
+
+function addHistoricalRun(db, { agentId = 'dsh', workdir = TMP_DIR, startedAt, finishedAt, executionKind = 'cli',
+  status = 'failed', ...result }) {
+  const run = db.createRun({ agentId, action: 'fixture', title: 'Historical usage', prompt: '', workdir, executionKind });
+  db.db.prepare('UPDATE runs SET started_at = ? WHERE id = ?').run(startedAt, run.id);
+  if (status !== 'running') {
+    db.finishRun(run.id, { status, exitCode: 7, summary: 'original summary', outputText: 'original output', ...result });
+    db.db.prepare('UPDATE runs SET finished_at = ?, duration_ms = ? WHERE id = ?')
+      .run(finishedAt, finishedAt - startedAt, run.id);
+  }
+  return db.getRunDetail(run.id).run;
+}
+
+function seedLegacyContract(db) {
+  db.exec(`
+    CREATE TABLE contracts (
+      id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'draft',
+      file_path TEXT DEFAULT '', content TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+    );
+    INSERT INTO contracts VALUES ('old-contract', 'Old contract', 'draft', NULL, 'Original content', 12, 34);
+  `);
+}
+
+function checkLegacyContract(db) {
+  const contract = db.getContract('old-contract');
+  assert.equal(contract.revision, 1);
+  assert.equal(contract.kind, 'contract');
+  assert.equal(contract.workspace_id, '');
+  assert.deepEqual(contract.revisions.map((revision) => ({ ...revision })), [{
+    revision: 1, title: 'Old contract', status: 'draft', kind: 'contract', workspace_id: '', file_path: '',
+    content: 'Original content', change_note: '', created_at: 12,
+  }]);
+}
+
 function checkDbMigration(HubDatabase) {
   const dataDir = path.join(TMP_DIR, 'legacy');
   fs.mkdirSync(dataDir);
@@ -176,6 +238,7 @@ function checkDbMigration(HubDatabase) {
       ('old-cli', 'codex', 'succeeded', unixepoch() * 1000, 12),
       ('old-active', 'dsh', 'running', unixepoch() * 1000, 0);
   `);
+  seedLegacyContract(legacy);
   legacy.close();
   const lockPath = path.join(dataDir, 'hub.lock');
   assert.throws(() => new HubDatabase(dataDir), /tokens_out/);
@@ -192,7 +255,8 @@ function checkDbMigration(HubDatabase) {
     const secondary = new HubDatabase(dataDir);
     try {
       assert.equal(secondary.isPrimaryOwner, false);
-      assert.equal(secondary.db.prepare('PRAGMA user_version').get().user_version, 1);
+      assert.equal(secondary.db.prepare('PRAGMA user_version').get().user_version, 2);
+      checkLegacyContract(secondary);
       assert.deepEqual(secondary.db.prepare(`
         SELECT id, status, execution_kind, usage_state, source, thread_id FROM runs ORDER BY id
       `).all().map((row) => Object.values(row)), [
@@ -215,12 +279,77 @@ function checkDbMigration(HubDatabase) {
       const recovered = primary.db.prepare("SELECT * FROM runs WHERE id = 'old-active'").get();
       assert.equal(recovered.status, 'failed');
       assert.match(recovered.error_text, /服务重启/);
+      checkLegacyContract(primary);
     } finally {
       primary.close();
     }
     assert.equal(fs.existsSync(lockPath), false);
     console.log('✓ SQLite migration rollback, historical classification, live-lock preservation and stale-lock takeover');
   });
+}
+
+function checkContractMigrationAndRevisions(HubDatabase, ConflictError) {
+  const dir = path.join(TMP_DIR, 'version-one');
+  new HubDatabase(dir).close();
+  const file = path.join(dir, 'hub.sqlite');
+  const legacy = new DatabaseSync(file);
+  legacy.exec(`
+    DROP TABLE contracts;
+    DROP TABLE contract_revisions;
+    CREATE TABLE contract_revisions (id INTEGER PRIMARY KEY);
+    PRAGMA user_version = 1;
+  `);
+  seedLegacyContract(legacy);
+  legacy.exec("ALTER TABLE contracts ADD COLUMN workspace_id TEXT NOT NULL DEFAULT ''");
+  assert.throws(() => new HubDatabase(dir), /contract_id/);
+  assert.equal(legacy.prepare('PRAGMA user_version').get().user_version, 1);
+  assert.ok(!legacy.prepare('PRAGMA table_info(contracts)').all().some(({ name }) => name === 'revision'));
+  assert.equal(fs.existsSync(path.join(dir, 'hub.lock')), false);
+  legacy.exec('DROP TABLE contract_revisions');
+  legacy.close();
+
+  const db = new HubDatabase(dir);
+  const secondary = new HubDatabase(dir);
+  try {
+    assert.equal(db.db.prepare('PRAGMA user_version').get().user_version, 2);
+    checkLegacyContract(db);
+    const initial = db.getContract('old-contract');
+    const updated = secondary.upsertContract({
+      id: initial.id, status: 'verified', kind: 'pitfall', workspace_id: 'workspace-a', file_path: 'docs/contract.md',
+      content: `Corrected ${SECRET_FIXTURES[0]}`, change_note: `Removed ${SECRET_FIXTURES[1]}`, expected_revision: 1,
+    });
+    assert.equal(updated.revision, 2);
+    assert.equal(updated.created_at, initial.created_at);
+    const current = db.getContract(initial.id);
+    assert.deepEqual(current.revisions.map(({ revision }) => revision), [2, 1]);
+    assert.deepEqual(current.revisions[1], initial.revisions[0]);
+    assert.equal(current.content, 'Corrected [REDACTED]');
+    assert.equal(current.revisions[0].content, current.content);
+    assert.equal(current.revisions[0].change_note, 'Removed [REDACTED]');
+    assert.throws(() => db.upsertContract({ id: initial.id, content: 'stale', expected_revision: 1 }),
+      (err) => err instanceof ConflictError && err.status === 409 && err.code === 'CONFLICT');
+    assert.throws(() => db.upsertContract({ id: initial.id, kind: 'unknown' }), /Invalid contract kind/);
+    assert.deepEqual(db.getContract(initial.id), current);
+
+    db.db.exec(`
+      CREATE TRIGGER fail_snapshot BEFORE INSERT ON contract_revisions
+      BEGIN SELECT RAISE(ABORT, 'snapshot failed'); END;
+    `);
+    assert.throws(() => db.upsertContract({ id: initial.id, title: 'rejected', expected_revision: 2 }), /snapshot failed/);
+    assert.deepEqual(db.getContract(initial.id), current);
+    db.db.exec('DROP TRIGGER fail_snapshot');
+    assert.equal(db.upsertContract({ id: initial.id, change_note: 'Next', expected_revision: '2' }).revision, 3);
+    const [listed] = db.listContracts({ kind: 'pitfall', workspace_id: 'workspace-a', status: 'verified', limit: 1 });
+    assert.ok(!Object.hasOwn(listed, 'content'));
+    assert.equal(listed.preview, 'Corrected [REDACTED]');
+    assert.equal(listed.revision, 3);
+    assert.deepEqual(db.getDashboardState().contracts, [listed]);
+    assert.deepEqual(db.listContracts({ kind: 'decision' }), []);
+  } finally {
+    secondary.close();
+    db.close();
+  }
+  console.log('✓ SQLite v1 → v2 migration, revision rollback, redacted snapshots and optimistic locking across connections');
 }
 
 async function checkConcurrentDbOpen() {
@@ -262,6 +391,102 @@ async function checkConcurrentDbOpen() {
   }
   assert.equal(fs.existsSync(path.join(dir, 'hub.lock')), false);
   console.log('✓ Concurrent first opens elect one SQLite owner and preserve its running task');
+}
+
+async function checkUsageCollectors(HubDatabase, { collectDshSessionUsage, collectAntigravityUsage }, config, runDshInspect) {
+  const dir = path.join(TMP_DIR, 'usage-fixtures');
+  const sessionsDir = path.join(dir, 'sessions');
+  const brainDir = path.join(dir, 'brain');
+  const workdir = path.join(dir, 'workspace');
+  fs.mkdirSync(workdir, { recursive: true });
+  const startedAt = Date.now() - 60_000;
+  const finishedAt = startedAt + 30_000;
+  const window = { startedAt, finishedAt };
+  const dsh = { ...window, workdir: fs.realpathSync(workdir), sessionsDir };
+  const agy = { ...window, brainDir };
+  assert.equal(collectDshSessionUsage(dsh), null);
+  assert.equal(collectAntigravityUsage(agy), null);
+
+  writeDshFixture(sessionsDir, dsh.workdir, 'zstd', [
+    dshMessage(startedAt - 3000, { inputTokens: 12, cacheReadTokens: 30, cacheWriteTokens: 3, outputTokens: 7 }),
+    'incomplete{',
+    { type: 'user/message', time: startedAt, data: { usage: { inputTokens: 999 } } },
+    dshMessage(startedAt - 3001, { inputTokens: 999 }),
+    dshMessage(finishedAt + 5001, { inputTokens: 999 }),
+    dshMessage(startedAt, {}),
+    dshMessage(startedAt, null),
+    dshMessage(startedAt, { inputTokens: '999' }),
+    dshMessage({ toString: 5 }, { inputTokens: 999 }),
+  ]);
+  writeDshFixture(sessionsDir, dsh.workdir, 'plain', [
+    dshMessage(new Date(finishedAt + 5000).toISOString(), { inputTokens: 4, cacheReadTokens: 6, outputTokens: 5 }),
+  ], false);
+  const corrupt = writeDshFixture(sessionsDir, dsh.workdir, 'corrupt', []);
+  fs.writeFileSync(corrupt, 'invalid zstd frame');
+  const stale = writeDshFixture(sessionsDir, dsh.workdir, 'stale-file', [dshMessage(startedAt, { inputTokens: 999 })]);
+  const staleTime = new Date(startedAt - 10_001);
+  fs.utimesSync(stale, staleTime, staleTime);
+  writeDshFixture(sessionsDir, path.join(dir, 'other'), 'other', [dshMessage(startedAt, { inputTokens: 7 })]);
+  const oldBucket = writeDshFixture(sessionsDir, path.join(dir, 'old'), 'old', [
+    dshMessage(startedAt, { inputTokens: 999 }),
+  ]);
+  fs.utimesSync(path.dirname(path.dirname(oldBucket)), staleTime, staleTime);
+  assert.deepEqual(collectDshSessionUsage(dsh), { tokensIn: 55, tokensOut: 12, steps: 2, source: 'dsh_session' });
+  assert.deepEqual(collectDshSessionUsage({ ...dsh, workdir: path.join(dir, 'missing') }),
+    { tokensIn: 62, tokensOut: 12, steps: 3, source: 'dsh_session' });
+
+  writeAntigravityFixture(brainDir, 'transcript', [
+    antigravityTurn(startedAt - 2000, 15, 100, 9),
+    'partial{',
+    antigravityTurn(finishedAt + 5000, 8, undefined, 2),
+    antigravityTurn(startedAt - 2001, 999, 0, 999),
+    antigravityTurn(finishedAt + 5001, 999, 0, 999),
+    antigravityTurn(startedAt, '999', 0, 999),
+    antigravityTurn(startedAt, 999, 0, undefined),
+    { created_at: { toString: 5 }, input_tokens: 999, output_tokens: 999 },
+  ]);
+  const staleTranscript = writeAntigravityFixture(brainDir, 'stale', [antigravityTurn(startedAt, 999, 0, 999)]);
+  fs.utimesSync(staleTranscript, staleTime, staleTime);
+  assert.deepEqual(collectAntigravityUsage(agy),
+    { tokensIn: 123, tokensOut: 11, turns: 2, source: 'antigravity_transcript' });
+
+  const db = new HubDatabase(path.join(dir, 'db'));
+  try {
+    const dshRun = addHistoricalRun(db, { ...window, workdir: dsh.workdir, status: 'timeout' });
+    const agyRun = addHistoricalRun(db, { ...window, agentId: 'antigravity', executionKind: 'host', status: 'cancelled' });
+    const unchanged = [
+      addHistoricalRun(db, { ...window, workdir: dsh.workdir, executionKind: 'demo' }),
+      addHistoricalRun(db, { ...window, workdir: dsh.workdir, tokensIn: 0, tokensOut: 0 }),
+      addHistoricalRun(db, { ...window, agentId: 'codex' }),
+      addHistoricalRun(db, { ...window, status: 'running' }),
+      addHistoricalRun(db, { ...window, finishedAt: startedAt }),
+      addHistoricalRun(db, { startedAt: 0, finishedAt: 10 }),
+      addHistoricalRun(db, { startedAt: startedAt - 60_000, finishedAt: startedAt - 59_000 }),
+    ];
+    assert.deepEqual(db.backfillHistoricalUsage({ sessionsDir, brainDir }),
+      { scanned: 3, updated: 2, dshUpdated: 1, antigravityUpdated: 1 });
+    for (const [before, tokens_in, tokens_out] of [[dshRun, 55, 12], [agyRun, 123, 11]]) {
+      const after = db.getRunDetail(before.id).run;
+      assert.deepEqual({ ...after }, { ...before, tokens_in, tokens_out, usage_state: 'reported' });
+    }
+    for (const before of unchanged) assert.deepEqual(db.getRunDetail(before.id).run, before);
+    assert.deepEqual(db.backfillHistoricalUsage({ sessionsDir, brainDir }),
+      { scanned: 1, updated: 0, dshUpdated: 0, antigravityUpdated: 0 });
+
+    const live = await runDshInspect({
+      db, config, workdir, prompt: 'Read-only usage fixture',
+      onRunCreated(run) {
+        writeDshFixture(DSH_SESSIONS_DIR, run.workdir, 'live', [
+          dshMessage(run.started_at, { inputTokens: 2, cacheReadTokens: 3, cacheWriteTokens: 5, outputTokens: 7 }),
+        ]);
+      },
+    });
+    assert.deepEqual([live.status, live.usage_state, live.tokens_in, live.tokens_out], ['succeeded', 'reported', 10, 7]);
+    fs.rmSync(DSH_SESSIONS_DIR, { recursive: true, force: true });
+  } finally {
+    db.close();
+  }
+  console.log('✓ Real Zstandard and transcript fixtures, time and cache accounting, live DSH reporting and idempotent backfill');
 }
 
 async function checkUsageAndRedaction(HubDatabase, config, runDshInspect) {
@@ -328,7 +553,7 @@ async function checkUsageAndRedaction(HubDatabase, config, runDshInspect) {
     const snapshot = db.getDashboardState();
     assert.deepEqual(snapshot.usage7d, report);
     assert.deepEqual(snapshot.contracts.map((row) => ({ ...row })), [{
-      id: contract.id, title: 'Contract', status: 'aligned', file_path: '',
+      id: contract.id, title: 'Contract', status: 'aligned', kind: 'contract', workspace_id: '', revision: 1, file_path: '',
       preview: content.slice(0, 240), content_length: content.length,
       created_at: contract.created_at, updated_at: contract.updated_at,
     }]);
@@ -385,13 +610,91 @@ function checkWaitRunWithoutListener(dataDir, port, token) {
   console.log('✓ wait-run uses file, environment and explicit tokens for authenticated run lookup and SSE');
 }
 
+async function checkHttpContractRoutes(request) {
+  const route = '/api/contracts';
+  for (const [method, url] of [['GET', route], ['GET', `${route}/missing`], ['POST', route]]) {
+    assert.equal((await request(method, url, null, {})).status, 401);
+  }
+  const decision = { title: 'Decision', kind: 'decision', workspace_id: 'http workspace', content: 'Initial' };
+  const created = await request('POST', route, decision);
+  assert.equal(created.status, 200);
+  const { id } = created.body.contract;
+  const updated = await request('POST', route, {
+    id, content: 'Approved', status: 'verified', expected_revision: 1, change_note: 'Approved by review',
+  });
+  assert.equal(updated.status, 200);
+  assert.equal(updated.body.contract.revision, 2);
+  assert.equal(updated.body.contract.kind, 'decision');
+  const conflict = await request('POST', route, { id, content: 'Stale', expected_revision: 1 });
+  assert.equal(conflict.status, 409);
+  assert.deepEqual(conflict.body, { error: `Contract ${id} is at revision 2`, code: 'CONFLICT' });
+  assert.equal((await request('POST', route, { ...decision, kind: 'invalid' })).status, 400);
+  const detail = await request('GET', `${route}/${id}`);
+  assert.deepEqual(detail.body.revisions.map(({ revision, content, change_note }) => [revision, content, change_note]),
+    [[2, 'Approved', 'Approved by review'], [1, 'Initial', '']]);
+  for (const other of [
+    { ...decision, kind: 'pitfall', status: 'verified' },
+    { ...decision, workspace_id: 'another workspace', status: 'verified' },
+    { ...decision, status: 'draft' },
+  ]) {
+    assert.equal((await request('POST', route, other)).status, 200);
+  }
+  const { body: { contracts } } = await request('GET', `${route}?kind=decision&workspace_id=http%20workspace&status=verified`);
+  assert.deepEqual(contracts.map(({ id }) => id), [id]);
+  assert.equal(contracts[0].revision, 2);
+  assert.ok(!Object.hasOwn(contracts[0], 'content'));
+  console.log('✓ Authenticated HTTP contract writes, conflict responses, immutable revisions and filtered lists');
+}
+
+async function checkMcpStartupBackfill(HubDatabase) {
+  const dir = path.join(TMP_DIR, 'startup-backfill');
+  const db = new HubDatabase(dir);
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ enableHttpServer: false }));
+  const startedAt = Date.now() - 60_000;
+  const run = addHistoricalRun(db, { startedAt, finishedAt: startedAt + 1000 });
+  const file = writeDshFixture(DSH_SESSIONS_DIR, run.workdir, 'startup', [
+    dshMessage(startedAt, { inputTokens: 8, outputTokens: 6 }),
+  ]);
+  const stop = async (child) => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exited = once(child, 'close');
+    child.kill('SIGTERM');
+    await exited;
+  };
+  const getRun = async (client) => (await client.call('tools/call', {
+    name: 'app_get_run_logs', arguments: { run_id: run.id },
+  })).structuredContent.run;
+  const secondary = startMcpClient(29889, dir);
+  try {
+    assert.equal((await getRun(secondary)).usage_state, 'unknown');
+  } finally {
+    await stop(secondary.child);
+    db.close();
+  }
+  const primary = startMcpClient(29889, dir);
+  try {
+    const deadline = Date.now() + 3000;
+    let reported = await getRun(primary);
+    while (reported.usage_state === 'unknown' && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      reported = await getRun(primary);
+    }
+    assert.deepEqual(reported, { ...run, tokens_in: 8, tokens_out: 6, usage_state: 'reported' });
+  } finally {
+    await stop(primary.child);
+    fs.rmSync(path.dirname(file), { recursive: true, force: true });
+  }
+  console.log('✓ Startup usage backfill runs on the primary MCP instance');
+}
+
 async function runModuleGuards() {
   const fromBuild = (name) => import(pathToFileURL(path.join(PLUGIN_ROOT, 'dist', `${name}.mjs`)).href);
-  const [{ HubDatabase }, { DEFAULT_CONFIG, loadConfig, saveConfig, probeAllClis },
-    { runCodex, runDshInspect, runCodexReview, validateExtraArgs }, { buildSafeChildEnv, redactSecrets }, { APP_VERSION }] =
-    await Promise.all(['db', 'config', 'runners', 'security', 'version'].map(fromBuild));
+  const [{ HubDatabase, ConflictError }, { DEFAULT_CONFIG, loadConfig, saveConfig, probeAllClis },
+    { runCodex, runDshInspect, runCodexReview, validateExtraArgs }, { buildSafeChildEnv, redactSecrets },
+    { APP_VERSION }, collectors] =
+    await Promise.all(['db', 'config', 'runners', 'security', 'version', 'usage-collectors'].map(fromBuild));
   await fromBuild('dispatch');
-  assert.equal(APP_VERSION, '1.7.0');
+  assert.equal(APP_VERSION, '1.8.0');
   assert.equal(JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'))).version, APP_VERSION);
   console.log(`✓ Staged plugin v${APP_VERSION} and dispatch module loaded from ${PLUGIN_ROOT}`);
 
@@ -430,11 +733,14 @@ async function runModuleGuards() {
   }
   console.log('✓ Child environment allowlists, credential patterns and runner argument boundaries');
   await checkDbMigration(HubDatabase);
+  checkContractMigrationAndRevisions(HubDatabase, ConflictError);
   await checkConcurrentDbOpen();
 
   const configWithMocks = { ...DEFAULT_CONFIG, codex: { ...DEFAULT_CONFIG.codex, bin: mockCodex },
     dsh: { ...DEFAULT_CONFIG.dsh, bin: mockDsh } };
+  await checkUsageCollectors(HubDatabase, collectors, configWithMocks, runDshInspect);
   await checkUsageAndRedaction(HubDatabase, configWithMocks, runDshInspect);
+  await checkMcpStartupBackfill(HubDatabase);
 
   const db = new HubDatabase(path.join(TMP_DIR, 'db-guard'));
   try {
@@ -661,8 +967,25 @@ async function runModuleGuards() {
         await Promise.allSettled([first.promise, isolated?.promise]);
       }
       assert.equal((await dispatch('codex_exec', { prompt: 'released', workdir: alias }).promise).status, 'succeeded');
-      const contract = httpDb.upsertContract({ title: 'Simulated contract', content: 'full contract' });
-      assert.equal((await request('GET', `/api/contracts/${contract.id}`)).body.content, 'full contract');
+      await checkHttpContractRoutes(request);
+      const startedAt = Date.now() - 60_000;
+      const usageRun = addHistoricalRun(httpDb, { startedAt, finishedAt: startedAt + 1000 });
+      const usageFile = writeDshFixture(DSH_SESSIONS_DIR, usageRun.workdir, 'http-backfill', [
+        dshMessage(startedAt, { inputTokens: 2, cacheWriteTokens: 1, outputTokens: 4 }),
+      ]);
+      const backfillRoute = '/api/usage/backfill';
+      assert.equal((await request('POST', backfillRoute, null, cookie)).status, 401);
+      assert.equal(httpDb.getRunDetail(usageRun.id).run.usage_state, 'unknown');
+      const backfill = await request('POST', backfillRoute);
+      assert.equal(backfill.status, 200);
+      assert.deepEqual(backfill.body, {
+        scanned: 1, updated: 1, dshUpdated: 1, antigravityUpdated: 0, usage7d: httpDb.getUsageReport({ window: '7d' }),
+      });
+      assert.deepEqual({ ...httpDb.getRunDetail(usageRun.id).run }, {
+        ...usageRun, tokens_in: 3, tokens_out: 4, usage_state: 'reported',
+      });
+      assert.equal((await request('POST', backfillRoute)).body.updated, 0);
+      fs.rmSync(path.dirname(usageFile), { recursive: true, force: true });
       const stream = new EventEmitter();
       const frames = [];
       stream.writeHead = (status, headers) => {
@@ -721,7 +1044,7 @@ async function runTests() {
     // 1. Handshake
     const init = await call('initialize', { protocolVersion: '2025-03-26', clientInfo: { name: 'verify', version: '1.0' } });
     assert.equal(init.serverInfo.name, 'ai-hub');
-    assert.equal(init.serverInfo.version, '1.7.0');
+    assert.equal(init.serverInfo.version, '1.8.0');
     assert.equal(init.protocolVersion, '2025-03-26');
     for (const protocolVersion of ['2024-11-05', '2025-06-18', '2025-11-25', '2099-01-01', undefined]) {
       const response = await call('initialize', { protocolVersion });
@@ -736,10 +1059,18 @@ async function runTests() {
     assert.equal(openTool._meta.ui.resourceUri, 'ui://ai-hub/dashboard.html');
     assert.equal(openTool._meta['com.google.antigravity/ui'].entrypoints.length, 2);
     assert.deepEqual(tools.find((tool) => tool.name === 'hub_get_usage').inputSchema.properties.window.enum, ['24h', '7d', '30d', 'all']);
+    const tokenSchema = tools.find((tool) => tool.name === 'hub_sync_agent_status').inputSchema.properties;
+    for (const field of ['tokens_in', 'tokens_out']) {
+      assert.equal(tokenSchema[field].type, 'integer');
+      assert.equal(tokenSchema[field].minimum, 0);
+    }
+    const contractList = tools.find((tool) => tool.name === 'hub_list_contracts');
+    assert.deepEqual(contractList.inputSchema.properties.kind.enum, ['contract', 'decision', 'pitfall', 'guardrail']);
 
     const appOnly = tools.filter((tool) => tool.name.startsWith('app_'));
-    assert.equal(appOnly.length, 7);
+    assert.equal(appOnly.length, 8);
     assert.ok(appOnly.some((tool) => tool.name === 'app_get_contract'), 'app_get_contract must exist');
+    assert.ok(appOnly.some((tool) => tool.name === 'app_backfill_usage'), 'app_backfill_usage must exist');
     for (const tool of appOnly) assert.deepEqual(tool._meta.ui.visibility, ['app']);
 
     // 3. Resources read (single-file MCP App HTML)
@@ -751,6 +1082,7 @@ async function runTests() {
     assert.ok(html.includes('toggle-aux-pane'), 'Includes file deep-link handler');
     assert.ok(html.includes('三家协作实时拓扑'), 'Includes live topology UI');
     assert.ok(html.includes('真实用量与省额度看板'), 'Includes real usage & delegation analytics UI');
+    assert.ok(html.includes('回补历史用量'), 'Includes historical usage backfill UI');
     assert.ok(html.includes('X-AI-Hub-Token'), 'Includes browser auth header');
     assert.ok(html.length < 10 * 1024 * 1024, 'Under 10 MiB limit');
 
@@ -961,7 +1293,7 @@ async function runTests() {
       const healthRes = await get('/health', {});
       assert.equal(healthRes.status, 200);
       assert.equal(healthRes.headers.get('access-control-allow-origin'), null);
-      assert.deepEqual(await healthRes.json(), { ok: true, service: 'ai-hub', version: '1.7.0' });
+      assert.deepEqual(await healthRes.json(), { ok: true, service: 'ai-hub', version: '1.8.0' });
       const stateRes = await get('/api/state');
       const stateJson = await stateRes.json();
       assert.equal(stateJson.metrics.totalRuns, 7);
@@ -970,7 +1302,8 @@ async function runTests() {
       assert.deepEqual(stateJson.usage7d, usage);
       assert.ok(!Object.hasOwn(stateJson.contracts[0], 'content'));
       const contract = ctrRes.structuredContent.contract;
-      assert.deepEqual(await (await get(`/api/contracts/${contract.id}`)).json(), contract);
+      assert.deepEqual(await (await get(`/api/contracts/${contract.id}`)).json(),
+        (await tool('app_get_contract', { id: contract.id })).structuredContent);
       assert.equal((await get('/api/contracts/missing')).status, 404);
       assert.deepEqual(await (await get('/api/usage?window=7d')).json(), usage);
       assert.equal((await get('/api/usage?window=30s')).status, 400);
@@ -1128,7 +1461,58 @@ async function runTests() {
       const after = await tool('codex_exec_backend', { prompt: 'Run after release', workdir: alias });
       assert.equal(after.structuredContent.run.status, 'succeeded');
       console.log('✓ Shared Codex/DSH concurrency, symlinked write-directory exclusion, worktree exemption and lock release');
+      await checkHttpContractRoutes(async (method, route, body, headers = authHeaders) => {
+        const response = await fetch(`${baseUrl}${route}`, {
+          method, headers, body: method === 'POST' ? JSON.stringify(body) : undefined,
+        });
+        return { status: response.status, body: await response.json() };
+      });
     }
+
+    const decision = { title: 'MCP decision', kind: 'decision', workspace_id: 'mcp-a', status: 'verified', content: 'Initial' };
+    const created = (await tool('hub_create_contract', decision)).structuredContent.contract;
+    const revised = (await tool('hub_create_contract', {
+      ...decision, id: created.id, expected_revision: 1, change_note: 'Revised', content: 'Changed',
+    })).structuredContent.contract;
+    assert.equal(revised.revision, 2);
+    const conflict = await tool('hub_create_contract', { ...decision, id: created.id, expected_revision: 1 });
+    assert.equal(conflict.isError, true);
+    assert.deepEqual(conflict.structuredContent, { error: `Contract ${created.id} is at revision 2`, code: 'CONFLICT' });
+    const contractDetail = (await tool('app_get_contract', { id: created.id })).structuredContent;
+    assert.deepEqual(contractDetail.revisions.map(({ revision, content }) => [revision, content]),
+      [[2, 'Changed'], [1, 'Initial']]);
+    for (const other of [
+      { ...decision, workspace_id: 'mcp-b' },
+      { ...decision, kind: 'guardrail' },
+      { ...decision, status: 'draft' },
+    ]) {
+      assert.equal((await tool('hub_create_contract', other)).structuredContent.contract.revision, 1);
+    }
+    const listed = (await tool('hub_list_contracts', {
+      workspace_id: 'mcp-a', kind: 'decision', status: 'verified',
+    })).structuredContent.contracts;
+    assert.deepEqual(listed.map(({ id }) => id), [created.id]);
+    assert.equal(listed[0].revision, 2);
+    assert.ok(!Object.hasOwn(listed[0], 'content'));
+    console.log('✓ MCP version conflicts, revision history and filtered compact contract lists');
+
+    const agy = (await tool('hub_sync_agent_status', { status: 'running', current_task: 'Usage fixture' })).structuredContent.run;
+    writeAntigravityFixture(ANTIGRAVITY_BRAIN_DIR, 'mcp-live', [antigravityTurn(agy.started_at, 10, 20, 3)]);
+    for (const value of [-1, 0.5, '2', null]) {
+      await checkToolError('hub_sync_agent_status', { status: 'error', tokens_in: value }, /non-negative integer/);
+    }
+    assert.equal((await tool('app_get_run_logs', { run_id: agy.id })).structuredContent.run.status, 'running');
+    const collected = (await tool('hub_sync_agent_status', { status: 'error' })).structuredContent.run;
+    assert.deepEqual([collected.id, collected.status, collected.usage_state, collected.tokens_in, collected.tokens_out],
+      [agy.id, 'failed', 'reported', 30, 3]);
+    const explicitRun = (await tool('hub_sync_agent_status', {
+      status: 'running', current_task: 'Explicit usage fixture',
+    })).structuredContent.run;
+    writeAntigravityFixture(ANTIGRAVITY_BRAIN_DIR, 'mcp-live', [antigravityTurn(explicitRun.started_at, 100, 200, 300)]);
+    const explicit = (await tool('hub_sync_agent_status', { status: 'idle', tokens_in: 0 })).structuredContent.run;
+    assert.deepEqual([explicit.id, explicit.status, explicit.usage_state, explicit.tokens_in, explicit.tokens_out],
+      [explicitRun.id, 'succeeded', 'reported', 0, 0]);
+    console.log('✓ MCP Antigravity transcript collection, explicit zero precedence and token validation');
 
     console.log(SKIP_HTTP_CHECK
       ? '✅ AI Hub module, MCP and simulated HTTP checks passed (live HTTP skipped).'

@@ -4,7 +4,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { ConfigError, loadConfig, probeAllClis, readHubAuth, resolveDataDir, saveConfig } from './config.mjs';
-import { HubDatabase, USAGE_WINDOWS } from './db.mjs';
+import { ConflictError, CONTRACT_KINDS, ContractInputError, HubDatabase, USAGE_WINDOWS } from './db.mjs';
 import { createDispatcher, DISPATCH_KINDS, DispatchError } from './dispatch.mjs';
 import { killRun } from './runners.mjs';
 import { startHttpServer } from './http-server.mjs';
@@ -27,6 +27,15 @@ const db = new HubDatabase(DATA_DIR);
 process.once('SIGINT', () => process.exit(130));
 process.once('SIGTERM', () => process.exit(143));
 db.syncModelLabels(currentConfig);
+if (db.isPrimaryOwner) {
+  setImmediate(() => {
+    try {
+      db.backfillHistoricalUsage();
+    } catch (err) {
+      process.stderr.write(`[ai-hub] Usage backfill failed: ${err.message}\n`);
+    }
+  });
+}
 
 function getDashboardHtmlPath() {
   if (process.env.AI_HUB_APP_HTML && fs.existsSync(process.env.AI_HUB_APP_HTML)) {
@@ -111,6 +120,8 @@ const TOOLS = [
         model_label: { type: 'string', description: 'Optional active model label (e.g. Gemini 4 Neon, Gemini 4 Carbon).' },
         notes: { type: 'string', description: 'Short status note or completion summary.' },
         workdir: { type: 'string', description: 'Optional active workspace directory path.' },
+        tokens_in: { type: 'integer', minimum: 0, description: 'Known input tokens for the run being closed.' },
+        tokens_out: { type: 'integer', minimum: 0, description: 'Known output tokens for the run being closed.' },
       },
       required: ['status'],
     },
@@ -119,17 +130,34 @@ const TOOLS = [
     name: 'hub_create_contract',
     title: 'Create or Update Shared API Contract',
     description:
-      'Store a shared frontend-backend API/interface contract in the AI Data Hub before dispatching parallel work to Codex and frontend implementation.',
+      'Create or revise a shared contract, decision, pitfall, or guardrail. Pass expected_revision to guard against concurrent edits.',
     inputSchema: {
       type: 'object',
       properties: {
         id: { type: 'string', description: 'Optional existing contract ID to update.' },
         title: { type: 'string', description: 'Contract title.' },
         status: { type: 'string', enum: ['draft', 'aligned', 'implemented', 'verified'] },
+        kind: { type: 'string', enum: CONTRACT_KINDS },
+        workspace_id: { type: 'string' },
         file_path: { type: 'string', description: 'Optional workspace file path for this contract.' },
         content: { type: 'string', description: 'Markdown/OpenAPI/TypeScript contract specification.' },
+        expected_revision: { type: 'integer', minimum: 1 },
+        change_note: { type: 'string', description: 'Reason for this revision.' },
       },
       required: ['title', 'content'],
+    },
+  },
+  {
+    name: 'hub_list_contracts',
+    title: 'List Shared Contracts and Decision Logs',
+    description: 'List compact contract and decision log entries. Filter by workspace, kind, or status.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workspace_id: { type: 'string' },
+        kind: { type: 'string', enum: CONTRACT_KINDS },
+        status: { type: 'string', enum: ['draft', 'aligned', 'implemented', 'verified'] },
+      },
     },
   },
   {
@@ -332,6 +360,13 @@ const TOOLS = [
     inputSchema: { type: 'object', properties: {} },
     _meta: { ui: { visibility: ['app'] } },
   },
+  {
+    name: 'app_backfill_usage',
+    title: 'App: Backfill Historical Token Usage',
+    description: 'App-only tool to backfill unreported DSH and Antigravity token usage from local session logs.',
+    inputSchema: { type: 'object', properties: {} },
+    _meta: { ui: { visibility: ['app'] } },
+  },
 ];
 
 function buildWaitCommand(runId) {
@@ -425,12 +460,19 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'hub_sync_agent_status': {
+      for (const [field, value] of Object.entries({ tokens_in: args.tokens_in, tokens_out: args.tokens_out })) {
+        if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
+          throw new DispatchError(`${field} must be a non-negative integer`);
+        }
+      }
       const synced = db.syncOrchestratorStatus({
         status: args.status,
         currentTask: args.current_task,
         modelLabel: args.model_label,
         notes: args.notes,
         workdir: args.workdir,
+        tokensIn: args.tokens_in,
+        tokensOut: args.tokens_out,
       });
       const runTag = synced.run ? ` | run_id=${synced.run.id} (${synced.runAction})` : '';
       return {
@@ -445,16 +487,22 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'hub_create_contract': {
-      const contract = db.upsertContract({
-        id: args.id,
-        title: args.title,
-        status: args.status || 'aligned',
-        filePath: args.file_path || '',
-        content: args.content,
-      });
+      const contract = db.upsertContract(args);
       return {
         content: [{ type: 'text', text: `已保存接口契约 [${contract.id}] ${contract.title} (状态: ${contract.status})` }],
         structuredContent: { contract },
+      };
+    }
+
+    case 'hub_list_contracts': {
+      const contracts = db.listContracts({
+        workspace_id: args.workspace_id,
+        kind: args.kind,
+        status: args.status,
+      });
+      return {
+        content: [{ type: 'text', text: JSON.stringify(contracts) }],
+        structuredContent: { contracts },
       };
     }
 
@@ -627,6 +675,15 @@ async function handleToolCall(name, args = {}) {
       };
     }
 
+    case 'app_backfill_usage': {
+      const result = db.backfillHistoricalUsage();
+      const snap = buildFullSnapshot();
+      return {
+        content: [{ type: 'text', text: `backfilled ${result.updated}` }],
+        structuredContent: { ...result, snapshot: snap, usage7d: snap.usage7d },
+      };
+    }
+
     default:
       throw Object.assign(new Error(`Unknown tool: ${name}`), { code: -32601 });
   }
@@ -672,10 +729,13 @@ async function handleRequest(req) {
         const result = await handleToolCall(params?.name, params?.arguments || {});
         return writeMessage({ jsonrpc: '2.0', id, result });
       } catch (err) {
-        if (!(err instanceof DispatchError || err instanceof ConfigError)) throw err;
+        if (!(err instanceof DispatchError || err instanceof ConfigError
+          || err instanceof ConflictError || err instanceof ContractInputError)) throw err;
+        const structuredContent = { error: err.message };
+        if (err instanceof ConflictError) structuredContent.code = err.code;
         return writeMessage({
           jsonrpc: '2.0', id,
-          result: { content: [{ type: 'text', text: err.message }], structuredContent: { error: err.message }, isError: true },
+          result: { content: [{ type: 'text', text: err.message }], structuredContent, isError: true },
         });
       }
     }

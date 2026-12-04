@@ -15,6 +15,9 @@ const SERVER_FILES = fs.readdirSync(SRC, { withFileTypes: true })
   .map((file) => file.name);
 
 async function build() {
+  if (!SERVER_FILES.includes('usage-collectors.mjs')) {
+    throw new Error('usage-collectors.mjs is required in both server bundles');
+  }
   for (const file of ['package.json', 'plugin/plugin.json']) {
     const { version } = JSON.parse(fs.readFileSync(path.join(ROOT, file), 'utf8'));
     if (version !== APP_VERSION) throw new Error(`${file} version must match APP_VERSION (${APP_VERSION})`);

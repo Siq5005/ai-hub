@@ -2,7 +2,7 @@
 
 Local multi-CLI AI Orchestrator, MCP Server & Real-Time Data Hub (**Antigravity + Codex CLI + DSH CLI**).
 
-## Features (v1.7.0)
+## Features (v1.8.0)
 
 - **Multi-CLI Orchestration**: Dispatch read-only scouts/inspections (`dsh_inspect`) and backend planning/execution/L2 double-blind review (`codex_plan_backend`, `codex_exec_backend`, `codex_review`) from one MCP server.
 - **Zero-Polling Async Wakeup**: Long-running tasks detach automatically (`soft_wait_sec` / `async: true`) and return a shell-quoted `wait-run.mjs` SSE waiter.
@@ -16,7 +16,7 @@ Local multi-CLI AI Orchestrator, MCP Server & Real-Time Data Hub (**Antigravity 
 
 ## Requirements
 
-- **Node.js `>= 22.5.0`** (uses built-in `node:sqlite`)
+- **Node.js `^22.15.0 || >=23.8.0`** (uses built-in SQLite and Zstandard)
 
 ## Quick Start
 

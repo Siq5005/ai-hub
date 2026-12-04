@@ -4,6 +4,7 @@ import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { getEnhancedPath, probeBinary } from './config.mjs';
 import { buildSafeChildEnv, redactSecrets, validateExtraArgs } from './security.mjs';
+import { collectDshSessionUsage } from './usage-collectors.mjs';
 
 export { validateExtraArgs } from './security.mjs';
 
@@ -290,6 +291,7 @@ export async function runDshInspect({
     });
 
     child.on('close', (code) => {
+      const finishedAt = Date.now();
       clearTimeout(timer);
       activeProcesses.delete(run.id);
       if (outPartial.trim()) db.appendLog(run.id, 'stdout', outPartial);
@@ -315,6 +317,10 @@ export async function runDshInspect({
             ? `${readonlyOk === false ? '[⚠️只读越界] ' : ''}检出 ${findings} 条 · ${makeSummary(finalOutput, '完成')}`
             : `DSH 退出码 ${code}: ${makeSummary(stderrBuf || stdoutBuf, '执行失败')}`;
 
+      if (child.pid) {
+        const usage = collectDshSessionUsage({ workdir, startedAt: run.started_at, finishedAt });
+        if (usage) db.updateRunTokens(run.id, usage.tokensIn, usage.tokensOut);
+      }
       resolve(
         db.finishRun(run.id, {
           status,

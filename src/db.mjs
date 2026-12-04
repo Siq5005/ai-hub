@@ -4,9 +4,16 @@ import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
 import { redactSecrets } from './security.mjs';
+import { collectAntigravityUsage, collectDshSessionUsage } from './usage-collectors.mjs';
 
 const usageWindows = new Map([['24h', 1], ['7d', 7], ['30d', 30], ['all', null]]);
 export const USAGE_WINDOWS = [...usageWindows.keys()];
+export const CONTRACT_KINDS = Object.freeze(['contract', 'decision', 'pitfall', 'guardrail']);
+const historicalUsageFilter = `
+  execution_kind != 'demo' AND usage_state = 'unknown'
+  AND status IN ('succeeded', 'failed', 'timeout', 'cancelled')
+  AND agent_id IN ('dsh', 'antigravity') AND started_at > 0 AND finished_at > started_at
+`;
 const dayMs = 24 * 60 * 60 * 1000;
 const busyTimeoutMs = 5000;
 const sqliteBusy = 5;
@@ -80,6 +87,15 @@ function agentStatusForAction(action) {
   if (action === 'dsh_inspect' || action === 'codex_review' || action === 'agy_review') return 'reviewing';
   if (action === 'codex_plan' || action === 'agy_plan') return 'planning';
   return 'running';
+}
+
+export class ConflictError extends Error {
+  status = 409;
+  code = 'CONFLICT';
+}
+
+export class ContractInputError extends Error {
+  status = 400;
 }
 
 export class HubDatabase extends EventEmitter {
@@ -208,7 +224,8 @@ export class HubDatabase extends EventEmitter {
     this.db.prepare("UPDATE agents SET name = '大肥龙 (Codex)', role = '复杂后端规划与 L2 终审' WHERE id = 'codex' AND name IN ('Codex CLI', 'GPT 龙娘 (Codex)')").run();
     this.db.prepare("UPDATE agents SET name = '大肥鱼 (DSH)', role = '高频 L1 只读审查与侦察' WHERE id = 'dsh' AND name = 'DSH CLI'").run();
 
-    if (this.db.prepare('PRAGMA user_version').get().user_version === 0) {
+    const { user_version: version } = this.db.prepare('PRAGMA user_version').get();
+    if (version === 0) {
       const columns = new Set(this.db.prepare('PRAGMA table_info(runs)').all().map(({ name }) => name));
       const newColumns = {
         thread_id: "TEXT DEFAULT ''",
@@ -227,6 +244,8 @@ export class HubDatabase extends EventEmitter {
       `);
     }
 
+    if (version < 2) this.#migrateContractRevisions();
+
     if (!this.isPrimaryOwner) return;
     // Recover any stale running tasks from a previous crash
     this.db.prepare(`
@@ -240,6 +259,41 @@ export class HubDatabase extends EventEmitter {
       SET status = 'idle', current_run_id = NULL, updated_at = ?
       WHERE status IN ('running', 'planning', 'reviewing')
     `).run(now);
+  }
+
+  #migrateContractRevisions() {
+    const columns = new Set(this.db.prepare('PRAGMA table_info(contracts)').all().map(({ name }) => name));
+    const newColumns = {
+      workspace_id: "TEXT NOT NULL DEFAULT ''",
+      kind: "TEXT NOT NULL DEFAULT 'contract'",
+      revision: 'INTEGER NOT NULL DEFAULT 1',
+    };
+    for (const [name, definition] of Object.entries(newColumns)) {
+      if (!columns.has(name)) this.db.exec(`ALTER TABLE contracts ADD COLUMN ${name} ${definition}`);
+    }
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS contract_revisions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        contract_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL,
+        kind TEXT NOT NULL DEFAULT 'contract',
+        workspace_id TEXT NOT NULL DEFAULT '',
+        file_path TEXT NOT NULL DEFAULT '',
+        content TEXT NOT NULL,
+        change_note TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL,
+        UNIQUE(contract_id, revision)
+      );
+      CREATE INDEX IF NOT EXISTS idx_contract_revisions_cid ON contract_revisions(contract_id, revision DESC);
+      INSERT INTO contract_revisions
+        (contract_id, revision, title, status, kind, workspace_id, file_path, content, created_at)
+      SELECT id, 1, title, status, kind, workspace_id, coalesce(file_path, ''), content, created_at
+      FROM contracts
+      WHERE NOT EXISTS (SELECT 1 FROM contract_revisions WHERE contract_id = contracts.id);
+      PRAGMA user_version = 2;
+    `);
   }
 
   syncModelLabels(config) {
@@ -289,14 +343,15 @@ export class HubDatabase extends EventEmitter {
     return run;
   }
 
-  syncOrchestratorStatus({ status, currentTask, modelLabel, notes, workdir = '' } = {}) {
+  syncOrchestratorStatus({ status, currentTask, modelLabel, notes, workdir = '', tokensIn, tokensOut } = {}) {
     const existing = this.db.prepare('SELECT * FROM agents WHERE id = ?').get('antigravity');
     if (!existing) return { agent: null, run: null, runAction: 'none' };
 
     const trimmedTask = String(currentTask ?? '').trim();
     const trimmedNotes = String(notes ?? '').trim();
     const activeRun = existing.current_run_id
-      ? this.db.prepare("SELECT * FROM runs WHERE id = ? AND status = 'running'").get(existing.current_run_id)
+      ? this.db.prepare("SELECT * FROM runs WHERE id = ? AND agent_id = 'antigravity' AND status = 'running'")
+        .get(existing.current_run_id)
       : null;
 
     if (status === 'planning' || status === 'running' || status === 'reviewing') {
@@ -359,6 +414,11 @@ export class HubDatabase extends EventEmitter {
 
     // Idle or error transition: close any active orchestrator run so metrics & history persist
     if (activeRun) {
+      if ((status === 'idle' || status === 'error') && tokensIn === undefined && tokensOut === undefined) {
+        const usage = collectAntigravityUsage({ startedAt: activeRun.started_at, finishedAt: Date.now() });
+        tokensIn = usage?.tokensIn;
+        tokensOut = usage?.tokensOut;
+      }
       const isErr = status === 'error';
       const finalSummary =
         trimmedNotes || (isErr ? `任务异常：${activeRun.title}` : `已完成：${activeRun.title}`);
@@ -369,6 +429,8 @@ export class HubDatabase extends EventEmitter {
       );
       const finishedRun = this.finishRun(activeRun.id, {
         status: isErr ? 'failed' : 'succeeded',
+        tokensIn,
+        tokensOut,
         exitCode: isErr ? 1 : 0,
         readonlyOk: 1,
         summary: finalSummary,
@@ -422,6 +484,31 @@ export class HubDatabase extends EventEmitter {
       WHERE id = ? AND status = 'running'
     `).run(input, output, runId);
     if (result.changes === 1) this.emit('state_changed', { reason: 'tokens_updated', runId });
+  }
+
+  backfillHistoricalUsage({ sessionsDir, brainDir } = {}) {
+    const runs = this.db.prepare(`
+      SELECT id, agent_id, started_at, finished_at, workdir FROM runs WHERE ${historicalUsageFilter}
+    `).all();
+    const update = this.db.prepare(`
+      UPDATE runs SET tokens_in = ?, tokens_out = ?, usage_state = 'reported'
+      WHERE id = ? AND ${historicalUsageFilter}
+    `);
+    let dshUpdated = 0;
+    let antigravityUpdated = 0;
+    for (const run of runs) {
+      const window = { startedAt: run.started_at, finishedAt: run.finished_at };
+      const usage = run.agent_id === 'dsh'
+        ? collectDshSessionUsage({ ...window, workdir: run.workdir, sessionsDir })
+        : collectAntigravityUsage({ ...window, brainDir });
+      if (!usage || tokenCount(usage.tokensIn) === null || tokenCount(usage.tokensOut) === null) continue;
+      if (update.run(usage.tokensIn, usage.tokensOut, run.id).changes !== 1) continue;
+      if (run.agent_id === 'dsh') dshUpdated += 1;
+      else antigravityUpdated += 1;
+    }
+    const updated = dshUpdated + antigravityUpdated;
+    if (updated) this.emit('state_changed', { reason: 'usage_backfilled' });
+    return { scanned: runs.length, updated, dshUpdated, antigravityUpdated };
   }
 
   updateRunThreadId(runId, threadId) {
@@ -506,24 +593,80 @@ export class HubDatabase extends EventEmitter {
     return updated;
   }
 
-  upsertContract({ id, title, status = 'aligned', filePath = '', content }) {
-    const now = Date.now();
-    const contractId = id || `ctr_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
-    const existing = this.db.prepare('SELECT * FROM contracts WHERE id = ?').get(contractId);
-    if (existing) {
-      this.db.prepare(`
-        UPDATE contracts SET title = ?, status = ?, file_path = ?, content = ?, updated_at = ?
-        WHERE id = ?
-      `).run(title ?? existing.title, status ?? existing.status, filePath ?? existing.file_path, content ?? existing.content, now, contractId);
-    } else {
-      this.db.prepare(`
-        INSERT INTO contracts (id, title, status, file_path, content, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `).run(contractId, title, status, filePath, content, now, now);
+  upsertContract(input = {}) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new ContractInputError('Contract input must be an object');
     }
-    const row = this.db.prepare('SELECT * FROM contracts WHERE id = ?').get(contractId);
+    const { id, title, status, kind, workspace_id, filePath, file_path = filePath, content,
+      expected_revision, change_note = '' } = input;
+    if (kind !== undefined && !CONTRACT_KINDS.includes(kind)) {
+      throw new ContractInputError(`Invalid contract kind: ${CONTRACT_KINDS.join(', ')}`);
+    }
+    for (const [field, value] of Object.entries({ id, title, status, workspace_id, file_path, content, change_note })) {
+      if (value != null && typeof value !== 'string') throw new ContractInputError(`${field} must be a string`);
+    }
+
+    const contractId = id || `ctr_${crypto.randomUUID()}`;
+    let row;
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const existing = this.db.prepare('SELECT * FROM contracts WHERE id = ?').get(contractId);
+      if (existing && expected_revision != null && Number(expected_revision) !== existing.revision) {
+        throw new ConflictError(`Contract ${contractId} is at revision ${existing.revision}`);
+      }
+      const nextTitle = title ?? existing?.title;
+      const nextContent = content ?? existing?.content;
+      if (nextTitle === undefined || nextContent === undefined) {
+        throw new ContractInputError('Contract title and content are required');
+      }
+      const now = Date.now();
+      row = this.db.prepare(`
+        INSERT INTO contracts (id, title, status, kind, workspace_id, revision, file_path, content, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (id) DO UPDATE SET
+          title = excluded.title, status = excluded.status, kind = excluded.kind,
+          workspace_id = excluded.workspace_id, revision = excluded.revision, file_path = excluded.file_path,
+          content = excluded.content, updated_at = excluded.updated_at
+        RETURNING *
+      `).get(
+        contractId, nextTitle, status ?? existing?.status ?? 'aligned', kind ?? existing?.kind ?? 'contract',
+        workspace_id ?? existing?.workspace_id ?? '', (existing?.revision ?? 0) + 1,
+        file_path ?? existing?.file_path ?? '', redactSecrets(nextContent), existing?.created_at ?? now, now,
+      );
+      this.db.prepare(`
+        INSERT INTO contract_revisions
+          (contract_id, revision, title, status, kind, workspace_id, file_path, content, change_note, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(row.id, row.revision, row.title, row.status, row.kind, row.workspace_id,
+        row.file_path, row.content, redactSecrets(change_note), now);
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
     this.emit('state_changed', { reason: 'contract_updated', contractId });
     return row;
+  }
+
+  listContracts({ workspace_id, kind, status, limit = 100 } = {}) {
+    if (kind !== undefined && !CONTRACT_KINDS.includes(kind)) {
+      throw new ContractInputError(`Invalid contract kind: ${CONTRACT_KINDS.join(', ')}`);
+    }
+    if (!Number.isSafeInteger(limit) || limit < 0) throw new ContractInputError('Invalid contract list limit');
+    const conditions = [];
+    const params = [];
+    for (const [column, value] of Object.entries({ workspace_id, kind, status })) {
+      if (value === undefined) continue;
+      if (typeof value !== 'string') throw new ContractInputError(`${column} must be a string`);
+      conditions.push(`${column} = ?`);
+      params.push(value);
+    }
+    return this.db.prepare(`
+      SELECT id, title, status, kind, workspace_id, revision, file_path, substr(content, 1, 240) AS preview,
+             length(content) AS content_length, created_at, updated_at
+      FROM contracts ${conditions.length ? `WHERE ${conditions.join(' AND ')}` : ''}
+      ORDER BY updated_at DESC, rowid DESC LIMIT ?
+    `).all(...params, limit);
   }
 
   getRunDetail(runId) {
@@ -536,7 +679,13 @@ export class HubDatabase extends EventEmitter {
   }
 
   getContract(id) {
-    return this.db.prepare('SELECT * FROM contracts WHERE id = ?').get(id) ?? null;
+    const contract = this.db.prepare('SELECT * FROM contracts WHERE id = ?').get(id);
+    if (!contract) return null;
+    const revisions = this.db.prepare(`
+      SELECT revision, title, status, kind, workspace_id, file_path, content, change_note, created_at
+      FROM contract_revisions WHERE contract_id = ? AND revision <= ? ORDER BY revision DESC
+    `).all(id, contract.revision);
+    return { ...contract, revisions };
   }
 
   getUsageReport({ window = '7d' } = {}) {
@@ -593,13 +742,7 @@ export class HubDatabase extends EventEmitter {
       `)
       .all();
     const activeRuns = recentRuns.filter((r) => r.status === 'running');
-    const contracts = this.db
-      .prepare(`
-        SELECT id, title, status, file_path, substr(content, 1, 240) AS preview,
-               length(content) AS content_length, created_at, updated_at
-        FROM contracts ORDER BY updated_at DESC LIMIT 15
-      `)
-      .all();
+    const contracts = this.listContracts({ limit: 15 });
 
     const perAgentRows = this.db
       .prepare(`

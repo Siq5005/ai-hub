@@ -4,7 +4,7 @@ import path from 'node:path';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { ConfigError, probeAllClis, saveConfig } from './config.mjs';
 import { createDispatcher, DispatchError } from './dispatch.mjs';
-import { USAGE_WINDOWS } from './db.mjs';
+import { ConflictError, ContractInputError, USAGE_WINDOWS } from './db.mjs';
 import { killRun } from './runners.mjs';
 import { APP_VERSION } from './version.mjs';
 
@@ -189,6 +189,15 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
         return sendJson(res, 200, detail);
       }
 
+      if (req.method === 'GET' && pathname === '/api/contracts') {
+        const contracts = db.listContracts({
+          workspace_id: searchParams.get('workspace_id') ?? undefined,
+          kind: searchParams.get('kind') || undefined,
+          status: searchParams.get('status') || undefined,
+        });
+        return sendJson(res, 200, { contracts });
+      }
+
       if (req.method === 'GET' && pathname.startsWith('/api/contracts/')) {
         const contract = db.getContract(decodeURIComponent(pathname.slice('/api/contracts/'.length)));
         if (!contract) return sendJson(res, 404, { error: 'Contract not found' });
@@ -221,6 +230,15 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
       if (req.method === 'POST' && pathname.startsWith('/api/')) {
         const body = await readJsonBody(req, res);
         if (body === undefined) return;
+        if (pathname === '/api/contracts') {
+          return sendJson(res, 200, { contract: db.upsertContract(body) });
+        }
+
+        if (pathname === '/api/usage/backfill') {
+          const result = db.backfillHistoricalUsage();
+          return sendJson(res, 200, { ...result, usage7d: db.getUsageReport({ window: '7d' }) });
+        }
+
         if (pathname === '/api/config') {
           const updated = saveConfig(dataDir, body);
           setConfig(updated);
@@ -249,7 +267,9 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
       if (res.destroyed || res.headersSent) return;
-      const status = err instanceof DispatchError ? err.status : err instanceof ConfigError || err instanceof URIError ? 400 : 500;
+      if (err instanceof ConflictError) return sendJson(res, err.status, { error: err.message, code: err.code });
+      const status = err instanceof DispatchError || err instanceof ContractInputError
+        ? err.status : err instanceof ConfigError || err instanceof URIError ? 400 : 500;
       sendJson(res, status, { error: err?.message || String(err) });
     }
   });

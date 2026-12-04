@@ -583,3 +583,12 @@ html, body {
 .muted {
   color: var(--text-3);
 }
+
+.revision-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 8px 0 6px;
+  font-size: 11px;
+}
