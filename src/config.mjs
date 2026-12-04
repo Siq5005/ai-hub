@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { PERSONA_PRESETS } from './adapters.mjs';
 import { buildSafeChildEnv, redactSecrets, validateExtraArgs } from './security.mjs';
 
 export const DEFAULT_CONFIG = {
@@ -27,6 +28,8 @@ export const DEFAULT_CONFIG = {
   httpPort: 19889,
   enableHttpServer: true,
   demoMode: false,
+  persona: 'default',
+  extraPaths: [],
 };
 
 const editableSections = ['codex', 'dsh', 'antigravity', 'concurrency'];
@@ -56,21 +59,35 @@ function validHttpPort(port) {
   return Number.isInteger(port) && port >= 1024 && port <= 65535;
 }
 
-export function getEnhancedPath() {
+function validExtraPath(value) {
+  return typeof value === 'string' && path.isAbsolute(value) && !/[\x00-\x1f\x7f-\x9f]/.test(value);
+}
+
+function validPersona(value) {
+  return typeof value === 'string' && Object.hasOwn(PERSONA_PRESETS, value);
+}
+
+export function getPlatformExtraPaths(platform = process.platform, extraPaths = []) {
   const home = os.homedir();
-  const extras = [
+  const localBin = path.join(home, '.local', 'bin');
+  const defaults = platform === 'darwin' ? [
     '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin',
     '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin',
     '/opt/homebrew/bin',
     '/usr/local/bin',
-    path.join(home, '.local', 'bin'),
+    localBin,
+  ] : [
+    localBin,
+    '/usr/local/bin',
     path.join(home, '.npm-global', 'bin'),
-    path.join(home, '.bun', 'bin'),
-    path.join(home, '.cargo', 'bin'),
-    path.join(home, '.volta', 'bin'),
-    path.join(home, '.asdf', 'shims'),
-    path.join(home, '.gemini', 'antigravity', 'bin'),
   ];
+  const envPaths = (process.env.AI_HUB_EXTRA_PATHS ?? '').split(path.delimiter);
+  return [...new Set([...defaults, ...extraPaths.filter(validExtraPath), ...envPaths.filter(validExtraPath)])];
+}
+
+export function getEnhancedPath(extraPaths = []) {
+  const extras = getPlatformExtraPaths(process.platform, extraPaths)
+    .filter((entry) => !entry.includes(path.delimiter));
   const current = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
   const merged = [...new Set([...current, ...extras])];
   return merged.join(path.delimiter);
@@ -96,6 +113,10 @@ function editableConfig(input) {
     result[section] = fields;
   }
   if (typeof input?.demoMode === 'boolean') result.demoMode = input.demoMode;
+  if (validPersona(input?.persona)) result.persona = input.persona;
+  if (Array.isArray(input?.extraPaths) && input.extraPaths.every(validExtraPath)) {
+    result.extraPaths = [...input.extraPaths];
+  }
   return result;
 }
 
@@ -124,6 +145,7 @@ function withEnvironment(config) {
   const envPort = Number(process.env.AI_HUB_HTTP_PORT);
   if (validHttpPort(envPort)) merged.httpPort = envPort;
   if (demoModeFromEnv()) merged.demoMode = true;
+  if (validPersona(process.env.AI_HUB_PERSONA)) merged.persona = process.env.AI_HUB_PERSONA;
   return merged;
 }
 
@@ -142,6 +164,12 @@ export function loadConfig(dataDir) {
 
 export function saveConfig(dataDir, partial) {
   const patch = editableConfig(partial);
+  if (partial?.persona !== undefined && patch.persona === undefined) {
+    throw new ConfigError('persona 必须是 default 或 neon-trio');
+  }
+  if (partial?.extraPaths !== undefined && patch.extraPaths === undefined) {
+    throw new ConfigError('extraPaths 必须是由不含控制字符的绝对路径组成的字符串数组');
+  }
   if (partial?.httpPort !== undefined) {
     if (!validHttpPort(partial.httpPort)) throw new ConfigError('httpPort 必须是 1024..65535 范围内的整数');
     patch.httpPort = partial.httpPort;
@@ -154,6 +182,7 @@ export function saveConfig(dataDir, partial) {
   if (patch.codex.bin === process.env.AI_HUB_CODEX_BIN) delete patch.codex.bin;
   if (patch.dsh.bin === process.env.AI_HUB_DSH_BIN) delete patch.dsh.bin;
   if (patch.demoMode === true && demoModeFromEnv()) delete patch.demoMode;
+  if (patch.persona === process.env.AI_HUB_PERSONA) delete patch.persona;
   const next = mergeConfig(diskConfig(dataDir), patch);
   try {
     for (const runner of ['codex', 'dsh']) validateExtraArgs(runner, next[runner].extraArgs);
@@ -173,7 +202,7 @@ export function saveConfig(dataDir, partial) {
   return withEnvironment(next);
 }
 
-export function probeBinary(bin) {
+export function probeBinary(bin, enhancedPath = getEnhancedPath()) {
   if (!bin || typeof bin !== 'string') {
     return { found: false, resolvedPath: null, version: null, error: '未配置命令路径' };
   }
@@ -204,7 +233,7 @@ export function probeBinary(bin) {
       }
     }
     if (!resolvedPath) {
-      const dirs = getEnhancedPath().split(path.delimiter);
+      const dirs = enhancedPath.split(path.delimiter);
       for (const dir of dirs) {
         const candidate = path.join(dir, expanded);
         if (fs.existsSync(candidate)) {
@@ -230,7 +259,7 @@ export function probeBinary(bin) {
       timeout: 3000,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: buildSafeChildEnv('probe', getEnhancedPath()),
+      env: buildSafeChildEnv('probe', enhancedPath),
     });
     version = redactSecrets(out).trim().split('\n')[0].slice(0, 80);
   } catch {
@@ -240,19 +269,20 @@ export function probeBinary(bin) {
 }
 
 export function probeAllClis(config, force = false) {
+  const enhancedPath = getEnhancedPath(config.extraPaths);
   const key = JSON.stringify([config.codex.bin, config.dsh.bin, config.codex.modelLabel,
-    config.dsh.modelLabel, config.antigravity.modelLabel, getEnhancedPath()]);
+    config.dsh.modelLabel, config.antigravity.modelLabel, enhancedPath]);
   if (!force && probeCache?.key === key && Date.now() < probeCache.expiresAt) return probeCache.result;
   const result = {
     codex: {
       bin: config.codex.bin,
       modelLabel: config.codex.modelLabel,
-      ...probeBinary(config.codex.bin),
+      ...probeBinary(config.codex.bin, enhancedPath),
     },
     dsh: {
       bin: config.dsh.bin,
       modelLabel: config.dsh.modelLabel,
-      ...probeBinary(config.dsh.bin),
+      ...probeBinary(config.dsh.bin, enhancedPath),
     },
     antigravity: {
       bin: 'agy',

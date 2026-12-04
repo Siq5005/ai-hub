@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { getAdapterDescriptors, PERSONA_PRESETS } from './adapters.mjs';
 import { ConfigError, loadConfig, probeAllClis, readHubAuth, resolveDataDir, saveConfig } from './config.mjs';
 import { ConflictError, CONTRACT_KINDS, ContractInputError, HubDatabase, USAGE_WINDOWS } from './db.mjs';
 import { createDispatcher, DISPATCH_KINDS, DispatchError } from './dispatch.mjs';
@@ -23,7 +24,7 @@ const QUICK_TITLES = {
 };
 const DATA_DIR = resolveDataDir(process.argv);
 let currentConfig = loadConfig(DATA_DIR);
-const db = new HubDatabase(DATA_DIR);
+const db = new HubDatabase(DATA_DIR, { persona: currentConfig.persona });
 process.once('SIGINT', () => process.exit(130));
 process.once('SIGTERM', () => process.exit(143));
 db.syncModelLabels(currentConfig);
@@ -69,10 +70,13 @@ function httpPort() {
 }
 
 function buildFullSnapshot() {
+  const clis = probeAllClis(currentConfig);
   return {
     ...db.getDashboardState(),
     config: currentConfig,
-    clis: probeAllClis(currentConfig),
+    clis,
+    adapters: getAdapterDescriptors(currentConfig, clis),
+    personaPresets: PERSONA_PRESETS,
     httpUrl: `http://127.0.0.1:${httpPort()}`,
     dataDir: DATA_DIR,
   };
@@ -83,7 +87,7 @@ const TOOLS = [
     name: 'open_ai_hub',
     title: 'AI 中台',
     description:
-      'Open the live AI Data Hub dashboard displaying status, streaming logs, contracts, and metrics for 氖基米 (Antigravity), 大肥龙 (Codex), and 大肥鱼 (DSH).',
+      'Open the live AI Data Hub dashboard displaying status, streaming logs, contracts, and metrics for Antigravity, Codex, and DSH.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -309,7 +313,7 @@ const TOOLS = [
   {
     name: 'app_update_config',
     title: 'App: Save CLI & Hub Configuration',
-    description: 'App-only tool updating codex/dsh binary paths, args, timeouts, or demo mode.',
+    description: 'App-only tool updating CLI paths, runner settings, demo mode, or agent persona.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -318,6 +322,8 @@ const TOOLS = [
         antigravity: { type: 'object' },
         concurrency: { type: 'object' },
         demoMode: { type: 'boolean' },
+        persona: { type: 'string', enum: Object.keys(PERSONA_PRESETS) },
+        extraPaths: { type: 'array', items: { type: 'string' } },
         httpPort: { type: 'integer', minimum: 1024, maximum: 65535 },
       },
     },
@@ -642,6 +648,7 @@ async function handleToolCall(name, args = {}) {
 
     case 'app_update_config': {
       currentConfig = saveConfig(DATA_DIR, args);
+      if (args.persona !== undefined) db.syncPersona(currentConfig.persona, { force: true });
       db.syncModelLabels(currentConfig);
       db.emit('state_changed', { reason: 'config_updated' });
       const snap = buildFullSnapshot();

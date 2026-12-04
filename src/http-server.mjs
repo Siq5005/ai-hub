@@ -2,6 +2,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { getAdapterDescriptors, PERSONA_PRESETS } from './adapters.mjs';
 import { ConfigError, probeAllClis, saveConfig } from './config.mjs';
 import { createDispatcher, DispatchError } from './dispatch.mjs';
 import { ConflictError, ContractInputError, USAGE_WINDOWS } from './db.mjs';
@@ -31,7 +32,14 @@ function readJsonBody(req, res) {
       req.off('end', onEnd);
       chunks = [];
       sendJson(res, 413, { error: 'Payload too large', code: 'PAYLOAD_TOO_LARGE' },
-        { Connection: 'close' }, () => req.destroy());
+        { Connection: 'close' }, () => {
+          if (typeof req.socket?.end === 'function') {
+            req.socket.end();
+            setTimeout(() => req.destroy(), 50).unref();
+          } else {
+            req.destroy();
+          }
+        });
       resolve(undefined);
     };
     const onData = (chunk) => {
@@ -109,10 +117,13 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
 
   const buildSnapshot = () => {
     const config = getConfig();
+    const clis = probeAllClis(config);
     return {
       ...db.getDashboardState(),
       config,
-      clis: probeAllClis(config),
+      clis,
+      adapters: getAdapterDescriptors(config, clis),
+      personaPresets: PERSONA_PRESETS,
       httpUrl: `http://127.0.0.1:${port}`,
     };
   };
@@ -182,6 +193,14 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
         return sendJson(res, 200, buildSnapshot());
       }
 
+      if (req.method === 'GET' && pathname === '/api/adapters') {
+        const config = getConfig();
+        return sendJson(res, 200, {
+          adapters: getAdapterDescriptors(config, probeAllClis(config)),
+          personaPresets: PERSONA_PRESETS,
+        });
+      }
+
       if (req.method === 'GET' && pathname.startsWith('/api/runs/')) {
         const runId = decodeURIComponent(pathname.slice('/api/runs/'.length));
         const detail = db.getRunDetail(runId);
@@ -242,6 +261,7 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
         if (pathname === '/api/config') {
           const updated = saveConfig(dataDir, body);
           setConfig(updated);
+          if (body?.persona !== undefined) db.syncPersona(updated.persona, { force: true });
           db.syncModelLabels(updated);
           db.emit('state_changed', { reason: 'config_updated' });
           return sendJson(res, 200, buildSnapshot());

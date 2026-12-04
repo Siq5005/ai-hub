@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-import * as esbuild from 'esbuild';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { APP_VERSION } from '../src/version.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -10,13 +9,14 @@ const ROOT = path.resolve(__dirname, '..');
 const DIST = path.join(ROOT, 'dist');
 const STAGE_PLUGIN = path.join(ROOT, 'build-plugin');
 const SRC = path.join(ROOT, 'src');
-const SERVER_FILES = fs.readdirSync(SRC, { withFileTypes: true })
+export const SERVER_FILES = fs.readdirSync(SRC, { withFileTypes: true })
   .filter((file) => file.isFile() && file.name.endsWith('.mjs'))
   .map((file) => file.name);
+export const PLUGIN_DIST_FILES = [...SERVER_FILES, 'dashboard.html'];
 
 async function build() {
-  if (!SERVER_FILES.includes('usage-collectors.mjs')) {
-    throw new Error('usage-collectors.mjs is required in both server bundles');
+  for (const file of ['adapters.mjs', 'usage-collectors.mjs']) {
+    if (!SERVER_FILES.includes(file)) throw new Error(`${file} is required in both server bundles`);
   }
   for (const file of ['package.json', 'plugin/plugin.json']) {
     const { version } = JSON.parse(fs.readFileSync(path.join(ROOT, file), 'utf8'));
@@ -25,6 +25,7 @@ async function build() {
   fs.mkdirSync(DIST, { recursive: true });
 
   // 1. Bundle MCP App UI into single self-contained HTML
+  const esbuild = await import('esbuild');
   const bundled = await esbuild.build({
     entryPoints: [path.join(ROOT, 'src', 'ui', 'dashboard.js')],
     bundle: true,
@@ -57,7 +58,7 @@ async function build() {
   fs.cpSync(path.join(ROOT, 'plugin'), STAGE_PLUGIN, { recursive: true, force: true });
   const stagedDist = path.join(STAGE_PLUGIN, 'dist');
   fs.mkdirSync(stagedDist, { recursive: true });
-  for (const file of [...SERVER_FILES, 'dashboard.html']) {
+  for (const file of PLUGIN_DIST_FILES) {
     fs.copyFileSync(path.join(DIST, file), path.join(stagedDist, file));
   }
   fs.chmodSync(path.join(STAGE_PLUGIN, 'dist', 'mcp-server.mjs'), 0o755);
@@ -69,7 +70,9 @@ async function build() {
   console.log(`[ai-hub] Staged plugin bundle -> ${STAGE_PLUGIN}`);
 }
 
-build().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+  build().catch((err) => {
+    console.error(err);
+    process.exitCode = 1;
+  });
+}

@@ -67,10 +67,20 @@ function fmtNum(n) {
   return String(num);
 }
 
-function agentIcon(id) {
-  if (id === 'antigravity') return '🐱';
-  if (id === 'codex') return '🐉';
-  return '🐳';
+function agentIcon(id, snap = state.snapshot) {
+  const persona = snap?.config?.persona;
+  const agyName = snap?.agents?.find((a) => a.id === 'antigravity')?.name || '';
+  const isNeon = persona === 'neon-trio' || agyName === '氖基米';
+  const preset = snap?.personaPresets?.[isNeon ? 'neon-trio' : 'default'];
+  if (preset?.[id]?.icon) return preset[id].icon;
+  if (isNeon) {
+    if (id === 'antigravity') return '🐱';
+    if (id === 'codex') return '🐉';
+    return '🐳';
+  }
+  if (id === 'antigravity') return '🎯';
+  if (id === 'codex') return '⚙️';
+  return '🔍';
 }
 
 function statusLabel(s) {
@@ -253,7 +263,15 @@ async function handleSaveConfig(e) {
   e.preventDefault();
   if (!state.configDraft) return;
   try {
+    const extraPaths = Array.isArray(state.configDraft.extraPaths)
+      ? state.configDraft.extraPaths
+      : String(state.configDraft.extraPathsText || '')
+          .split(/[\n,]/)
+          .map((s) => s.trim())
+          .filter(Boolean);
     const snap = await callBackend('app_update_config', {
+      persona: state.configDraft.persona || 'default',
+      extraPaths,
       codex: state.configDraft.codex,
       dsh: state.configDraft.dsh,
       antigravity: state.configDraft.antigravity,
@@ -379,19 +397,19 @@ function renderTopologySvg(snap) {
                 <!-- Center Lead: Antigravity -->
                 <rect x="175" y="10" width="210" height="52" rx="10" fill="rgba(56,189,248,0.10)" stroke="${strokeFor(agy)}" stroke-width="1.8" />
                 <circle cx="191" cy="28" r="4.5" fill="${dotFor(agy)}" />
-                <text x="202" y="32" fill="currentColor" font-size="12" font-weight="700">🐱 氖基米 · 总控/前端</text>
+                <text x="202" y="32" fill="currentColor" font-size="12" font-weight="700">${agentIcon('antigravity', snap)} ${esc(agy.name || 'Lead Orchestrator')}</text>
                 <text x="191" y="50" fill="currentColor" opacity="0.72" font-size="10">${esc(statusLabel(agy.status))} · ${esc(shortTask(agy, agy.model_label))}</text>
 
                 <!-- Left Worker: Codex -->
                 <rect x="20" y="104" width="245" height="50" rx="10" fill="rgba(129,140,248,0.08)" stroke="${strokeFor(codex)}" stroke-width="1.8" />
                 <circle cx="36" cy="122" r="4.5" fill="${dotFor(codex)}" />
-                <text x="47" y="126" fill="currentColor" font-size="12" font-weight="700">🐉 大肥龙 · 后端/L2</text>
+                <text x="47" y="126" fill="currentColor" font-size="12" font-weight="700">${agentIcon('codex', snap)} ${esc(codex.name || 'Codex Worker')}</text>
                 <text x="36" y="143" fill="currentColor" opacity="0.72" font-size="10">${esc(statusLabel(codex.status))} · ${esc(shortTask(codex, codex.model_label))}</text>
 
                 <!-- Right Worker: DSH -->
                 <rect x="295" y="104" width="245" height="50" rx="10" fill="rgba(34,197,94,0.08)" stroke="${strokeFor(dsh)}" stroke-width="1.8" />
                 <circle cx="311" cy="122" r="4.5" fill="${dotFor(dsh)}" />
-                <text x="322" y="126" fill="currentColor" font-size="12" font-weight="700">🐳 大肥鱼 · L1 只读</text>
+                <text x="322" y="126" fill="currentColor" font-size="12" font-weight="700">${agentIcon('dsh', snap)} ${esc(dsh.name || 'DSH Inspector')}</text>
                 <text x="311" y="143" fill="currentColor" opacity="0.72" font-size="10">${esc(statusLabel(dsh.status))} · ${esc(shortTask(dsh, dsh.model_label))}</text>
               </svg>
             </div>`
@@ -440,11 +458,14 @@ function fmtOptionalTokens(tin, tout) {
   return `${fmtNum(total)} <span class="muted">(${fmtNum(tin || 0)}↑ / ${fmtNum(tout || 0)}↓)</span>`;
 }
 
-function agentDisplayName(id) {
-  if (id === 'antigravity') return '🐱 氖基米';
-  if (id === 'codex') return '🐉 大肥龙';
-  if (id === 'dsh') return '🐳 大肥鱼';
-  return id;
+function agentDisplayName(id, snap = state.snapshot) {
+  const agent = snap?.agents?.find((a) => a.id === id);
+  const icon = agentIcon(id, snap);
+  if (agent?.name) return `${icon} ${esc(agent.name)}`;
+  if (id === 'antigravity') return `${icon} Lead Orchestrator`;
+  if (id === 'codex') return `${icon} Codex Worker`;
+  if (id === 'dsh') return `${icon} DSH Inspector`;
+  return esc(id);
 }
 
 async function selectUsageWindow(win) {
@@ -906,15 +927,26 @@ function renderSettings(snap) {
             <input class="input" id="cfg-agy-model" value="${esc(d.antigravity.modelLabel)}" />
           </div>
           <div class="field">
-            <label>🐳 大肥鱼 DSH 超时 (秒，默认 600)</label>
+            <label>角色展示预设（Persona）</label>
+            <select class="select" id="cfg-persona">
+              <option value="default" ${(d.persona || 'default') === 'default' ? 'selected' : ''}>🎯 Neutral（开源中性：Lead / Codex / DSH）</option>
+              <option value="neon-trio" ${d.persona === 'neon-trio' ? 'selected' : ''}>🐱 Neon Trio（氖基米 · 大肥龙 · 大肥鱼）</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>额外 CLI 搜索目录（可选，逗号分隔绝对路径）</label>
+            <input class="input" id="cfg-extra-paths" value="${esc(Array.isArray(d.extraPaths) ? d.extraPaths.join(', ') : '')}" placeholder="/usr/local/bin, /opt/custom/bin" />
+          </div>
+          <div class="field">
+            <label>DSH 超时 (秒，默认 600)</label>
             <input class="input" type="number" min="30" max="3600" step="30" id="cfg-dsh-timeout" value="${esc(d.dsh.timeoutSec ?? 600)}" />
           </div>
           <div class="field">
-            <label>🐉 大肥龙 规划/审查超时 (秒，默认 600)</label>
+            <label>Codex 规划/审查超时 (秒，默认 600)</label>
             <input class="input" type="number" min="30" max="3600" step="30" id="cfg-codex-plan-timeout" value="${esc(d.codex.planTimeoutSec ?? 600)}" />
           </div>
           <div class="field">
-            <label>🐉 大肥龙 执行超时 (秒，默认 1200)</label>
+            <label>Codex 执行超时 (秒，默认 1200)</label>
             <input class="input" type="number" min="30" max="3600" step="30" id="cfg-codex-exec-timeout" value="${esc(d.codex.execTimeoutSec ?? 1200)}" />
           </div>
         </div>
@@ -933,6 +965,36 @@ function renderSettings(snap) {
         </div>
       </form>
     </div>
+
+    ${
+      Array.isArray(snap.adapters) && snap.adapters.length > 0
+        ? `<div class="card">
+             <div class="section-title">已注册多 CLI 适配器契约</div>
+             <div class="usage-table-wrap">
+               <table class="usage-table">
+                 <thead>
+                   <tr><th>适配器</th><th>状态</th><th>能力</th><th>沙箱策略</th><th>用量来源</th></tr>
+                 </thead>
+                 <tbody>
+                   ${snap.adapters
+                     .map(
+                       (ad) => `
+                     <tr>
+                       <td><strong>${agentIcon(ad.id, snap)} ${esc(ad.id)}</strong> <span class="muted">(${esc(ad.kind)})</span></td>
+                       <td>${ad.kind === 'host' || ad.found ? '<span class="badge ok">就绪</span>' : '<span class="badge warning">未找到</span>'}</td>
+                       <td><code>${esc((ad.capabilities || []).join(', '))}</code></td>
+                       <td>${esc(ad.sandbox)}</td>
+                       <td><code>${esc(ad.usageSource)}</code></td>
+                     </tr>
+                   `
+                     )
+                     .join('')}
+                 </tbody>
+               </table>
+             </div>
+           </div>`
+        : ''
+    }
 
     <div class="card">
       <div class="section-title">解耦数据服务地址（供 CC GUI / 浏览器接入）</div>
@@ -962,14 +1024,23 @@ function render() {
   else if (state.tab === 'contracts') bodyHtml = renderContracts(snap);
   else bodyHtml = renderSettings(snap);
 
+  const agyAgent = (snap.agents || []).find((a) => a.id === 'antigravity');
+  const codexAgent = (snap.agents || []).find((a) => a.id === 'codex');
+  const dshAgent = (snap.agents || []).find((a) => a.id === 'dsh');
+  const headerSubtitle = [
+    `${agentIcon('antigravity', snap)} ${agyAgent?.name || 'Lead Orchestrator'}`,
+    `${agentIcon('codex', snap)} ${codexAgent?.name || 'Codex Worker'}`,
+    `${agentIcon('dsh', snap)} ${dshAgent?.name || 'DSH Inspector'}`,
+  ].join(' · ');
+
   root.innerHTML = `
     <div class="hub-shell">
       <div class="hub-header">
         <div class="hub-title-group">
-          <div class="cat-badge">🐱</div>
+          <div class="cat-badge">${agentIcon('antigravity', snap)}</div>
           <div>
             <h1 class="hub-title">AI 三家数据中台 <span class="version-tag">v${esc(APP_VERSION)}</span></h1>
-            <div class="hub-subtitle">🐱 氖基米总控 · 🐉 大肥龙后端 · 🐳 大肥鱼只读质检</div>
+            <div class="hub-subtitle">${esc(headerSubtitle)}</div>
           </div>
         </div>
         <div class="header-actions">
@@ -1092,6 +1163,15 @@ function bindEvents() {
     });
     document.getElementById('cfg-agy-model')?.addEventListener('input', (e) => {
       state.configDraft.antigravity.modelLabel = e.target.value;
+    });
+    document.getElementById('cfg-persona')?.addEventListener('change', (e) => {
+      state.configDraft.persona = e.target.value;
+    });
+    document.getElementById('cfg-extra-paths')?.addEventListener('input', (e) => {
+      state.configDraft.extraPaths = e.target.value
+        .split(/[\n,]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
     });
     document.getElementById('cfg-dsh-timeout')?.addEventListener('input', (e) => {
       state.configDraft.dsh.timeoutSec = Number(e.target.value) || 600;

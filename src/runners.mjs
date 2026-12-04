@@ -140,7 +140,8 @@ export async function runDshInspect({
   const extraArgs = validateExtraArgs('dsh', config.dsh.extraArgs);
   const effectiveTimeout = Number(timeoutSec) || config.dsh.timeoutSec || 600;
   const runTitle = title || `DSH 只读审查 (${checkType})`;
-  const probe = probeBinary(config.dsh.bin);
+  const enhancedPath = getEnhancedPath(config.extraPaths);
+  const probe = probeBinary(config.dsh.bin, enhancedPath);
   const isDemo = config.demoMode && !probe.found;
   const run = db.createRun({
     agentId: 'dsh',
@@ -224,7 +225,7 @@ export async function runDshInspect({
   return new Promise((resolve) => {
     const child = spawn(probe.resolvedPath, args, {
       cwd: workdir,
-      env: buildSafeChildEnv('dsh', getEnhancedPath()),
+      env: buildSafeChildEnv('dsh', enhancedPath),
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: true,
     });
@@ -367,7 +368,8 @@ export async function runCodex({
           ? 'Codex 独立双盲方案'
           : 'Codex 后端规划'
         : 'Codex 后端执行');
-  const probe = probeBinary(config.codex.bin);
+  const enhancedPath = getEnhancedPath(config.extraPaths);
+  const probe = probeBinary(config.codex.bin, enhancedPath);
   const isDemo = config.demoMode && !probe.found;
   const run = db.createRun({
     agentId: 'codex',
@@ -463,7 +465,7 @@ export async function runCodex({
   return new Promise((resolve) => {
     const child = spawn(probe.resolvedPath, args, {
       cwd: workdir,
-      env: buildSafeChildEnv('codex', getEnhancedPath()),
+      env: buildSafeChildEnv('codex', enhancedPath),
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: true,
     });
@@ -622,7 +624,8 @@ export async function runCodexReview({
   const runTitle =
     title ||
     `${blindMode ? 'Codex 双盲独立评审' : 'Codex L2 红线终审'}${highRisk ? ' (高危深度)' : ''}`;
-  const probe = probeBinary(config.codex.bin);
+  const enhancedPath = getEnhancedPath(config.extraPaths);
+  const probe = probeBinary(config.codex.bin, enhancedPath);
   const isDemo = config.demoMode && !probe.found;
   const run = db.createRun({
     agentId: 'codex',
@@ -734,7 +737,7 @@ export async function runCodexReview({
   return new Promise((resolve) => {
     const child = spawn(probe.resolvedPath, args, {
       cwd: workdir,
-      env: buildSafeChildEnv('codex', getEnhancedPath()),
+      env: buildSafeChildEnv('codex', enhancedPath),
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: true,
     });

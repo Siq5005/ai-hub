@@ -1,0 +1,28 @@
+{
+  "codex": {
+    "bin": "codex",
+    "modelLabel": "GPT 6.2-sol",
+    "extraArgs": [],
+    "planTimeoutSec": 600,
+    "execTimeoutSec": 1200
+  },
+  "dsh": {
+    "bin": "dsh",
+    "modelLabel": "DeepSeek v4.1 Flash",
+    "profile": "headless",
+    "extraArgs": [],
+    "timeoutSec": 600
+  },
+  "antigravity": {
+    "modelLabel": "Gemini 4 Neon"
+  },
+  "concurrency": {
+    "codex": 2,
+    "dsh": 4
+  },
+  "httpPort": 19889,
+  "enableHttpServer": true,
+  "demoMode": false,
+  "persona": "default",
+  "extraPaths": []
+}

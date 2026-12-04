@@ -1,15 +1,16 @@
+import { ADAPTER_REGISTRY } from './adapters.mjs';
+
 const safeEnvKeys = new Set([
   'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'COLORTERM', 'LANG', 'LC_ALL', 'LC_CTYPE',
   'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_CACHE_HOME', 'XDG_STATE_HOME',
   'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'no_proxy',
   'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
 ]);
-const runnerPrefixes = new Map([['codex', /^(CODEX|OPENAI)_/], ['dsh', /^(DSH|DEEPSEEK)_/]]);
 
 export function buildSafeChildEnv(runnerType, extraPath) {
-  const runnerPrefix = runnerPrefixes.get(runnerType);
+  const prefixes = Object.hasOwn(ADAPTER_REGISTRY, runnerType) ? ADAPTER_REGISTRY[runnerType].envAllowPrefixes : [];
   const env = Object.fromEntries(Object.entries(process.env)
-    .filter(([key]) => safeEnvKeys.has(key) || runnerPrefix?.test(key)));
+    .filter(([key]) => safeEnvKeys.has(key) || prefixes.some((prefix) => key.startsWith(prefix))));
   if (extraPath !== undefined) env.PATH = extraPath;
   return env;
 }

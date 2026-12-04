@@ -1,8 +1,8 @@
 {
   "name": "ai-hub",
   "displayName": "AI 三家数据中台",
-  "version": "1.8.0",
-  "description": "Multi-CLI AI Orchestrator and real-time data hub: 🐱 氖基米 (Antigravity) leads orchestration & frontend with live run tracking, 🐉 大肥龙 (Codex / GPT 6.2-sol) handles backend planning/execution & L2 review, and 🐳 大肥鱼 (DSH / DeepSeek v4.1 Flash) performs strictly read-only L1 inspection.",
+  "version": "2.0.0",
+  "description": "Multi-CLI AI Orchestrator and real-time data hub for Antigravity orchestration and frontend work, Codex backend planning, execution and L2 review, and DSH read-only L1 inspection.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开 AI 中台实时大屏，检查三家 CLI 连通性与当前状态",

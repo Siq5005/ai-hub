@@ -1,14 +1,17 @@
 {
   "name": "ai-hub",
-  "version": "1.8.0",
+  "version": "2.0.0",
   "license": "MIT",
   "engines": {
     "node": "^22.15.0 || >=23.8.0"
   },
   "type": "module",
   "description": "Local multi-CLI AI Orchestrator & Real-time Data Hub (Antigravity + Codex + DSH)",
+  "keywords": ["mcp", "mcp-app", "ai-orchestration", "antigravity", "codex", "deepseek"],
+  "files": ["src/", "scripts/", "plugin/", "config.example.json", "README.md", "README.zh-CN.md", "LICENSE"],
   "scripts": {
     "build": "node scripts/build.mjs",
+    "check:release": "node scripts/release-check.mjs",
     "deploy": "node scripts/deploy.mjs",
     "start": "node src/mcp-server.mjs",
     "test": "node scripts/build.mjs && AI_HUB_TEST_PLUGIN_ROOT=build-plugin node test/verify.mjs"

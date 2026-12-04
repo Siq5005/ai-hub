@@ -3,6 +3,8 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
+import { PERSONA_PRESETS } from './adapters.mjs';
+import { DEFAULT_CONFIG } from './config.mjs';
 import { redactSecrets } from './security.mjs';
 import { collectAntigravityUsage, collectDshSessionUsage } from './usage-collectors.mjs';
 
@@ -102,7 +104,7 @@ export class HubDatabase extends EventEmitter {
   #releaseLock;
   #openLogPems = new Map();
 
-  constructor(dataDir) {
+  constructor(dataDir, { persona = 'default' } = {}) {
     super();
     this.dataDir = dataDir;
     fs.mkdirSync(dataDir, { recursive: true });
@@ -111,14 +113,14 @@ export class HubDatabase extends EventEmitter {
     try {
       this.db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
       enableWal(this.db);
-      this.initSchema();
+      this.initSchema(persona);
     } catch (err) {
       this.close();
       throw err;
     }
   }
 
-  initSchema() {
+  initSchema(persona) {
     // Serialize lock takeover and recovery across all connections to this database.
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -134,7 +136,7 @@ export class HubDatabase extends EventEmitter {
         };
         process.once('exit', this.#releaseLock);
       }
-      this.#initSchema();
+      this.#initSchema(persona);
       this.db.exec('COMMIT');
     } catch (err) {
       this.db.exec('ROLLBACK');
@@ -151,7 +153,7 @@ export class HubDatabase extends EventEmitter {
     }
   }
 
-  #initSchema() {
+  #initSchema(persona) {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS agents (
         id TEXT PRIMARY KEY,
@@ -211,18 +213,7 @@ export class HubDatabase extends EventEmitter {
     `);
 
     const now = Date.now();
-    const seed = this.db.prepare(`
-      INSERT OR IGNORE INTO agents (id, name, role, model_label, status, current_task, notes, updated_at)
-      VALUES (?, ?, ?, ?, 'idle', '', '', ?)
-    `);
-    seed.run('antigravity', '氖基米 (Antigravity)', '总调度 + 前端规划执行', 'Gemini 4 Neon', now);
-    seed.run('codex', '大肥龙 (Codex)', '复杂后端规划与 L2 终审', 'GPT 6.2-sol', now);
-    seed.run('dsh', '大肥鱼 (DSH)', '高频 L1 只读审查与侦察', 'DeepSeek v4.1 Flash', now);
-
-    // Upgrade legacy default names in existing databases cleanly
-    this.db.prepare("UPDATE agents SET name = '氖基米 (Antigravity)' WHERE id = 'antigravity' AND name IN ('小氖猫 (Antigravity)')").run();
-    this.db.prepare("UPDATE agents SET name = '大肥龙 (Codex)', role = '复杂后端规划与 L2 终审' WHERE id = 'codex' AND name IN ('Codex CLI', 'GPT 龙娘 (Codex)')").run();
-    this.db.prepare("UPDATE agents SET name = '大肥鱼 (DSH)', role = '高频 L1 只读审查与侦察' WHERE id = 'dsh' AND name = 'DSH CLI'").run();
+    this.syncPersona(persona);
 
     const { user_version: version } = this.db.prepare('PRAGMA user_version').get();
     if (version === 0) {
@@ -294,6 +285,21 @@ export class HubDatabase extends EventEmitter {
       WHERE NOT EXISTS (SELECT 1 FROM contract_revisions WHERE contract_id = contracts.id);
       PRAGMA user_version = 2;
     `);
+  }
+
+  syncPersona(persona = 'default', { force = false } = {}) {
+    if (typeof persona !== 'string' || !Object.hasOwn(PERSONA_PRESETS, persona)) {
+      throw new RangeError('Unknown agent persona');
+    }
+    const agents = Object.entries(PERSONA_PRESETS[persona]);
+    const values = agents.map(() => "(?, ?, ?, ?, 'idle', '', '', ?)").join(', ');
+    const now = Date.now();
+    this.db.prepare(`
+      INSERT INTO agents (id, name, role, model_label, status, current_task, notes, updated_at)
+      VALUES ${values}
+      ON CONFLICT(id) DO UPDATE SET name = excluded.name, role = excluded.role, updated_at = excluded.updated_at
+      WHERE ? AND (agents.name != excluded.name OR agents.role != excluded.role)
+    `).run(...agents.flatMap(([id, { name, role }]) => [id, name, role, DEFAULT_CONFIG[id].modelLabel, now]), Number(force));
   }
 
   syncModelLabels(config) {

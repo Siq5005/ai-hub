@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
 import http from 'node:http';
@@ -12,6 +12,7 @@ import { Readable } from 'node:stream';
 import { zstdCompressSync } from 'node:zlib';
 
 const PLUGIN_ROOT = path.resolve(process.env.AI_HUB_TEST_PLUGIN_ROOT || fileURLToPath(new URL('../build-plugin', import.meta.url)));
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const START_SCRIPT = path.join(PLUGIN_ROOT, 'bin', 'start-server.sh');
 const SKIP_HTTP_CHECK = process.env.AI_HUB_SKIP_HTTP_CHECK === '1';
 const TMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-hub test-'));
@@ -115,7 +116,8 @@ exit 0
 
 function startMcpClient(port, dataDir = DATA_DIR) {
   const env = { ...process.env, AI_HUB_HTTP_PORT: String(port) };
-  for (const key of ['AI_HUB_CODEX_BIN', 'AI_HUB_DSH_BIN', 'AI_HUB_DEMO_MODE', 'AI_HUB_APP_HTML']) delete env[key];
+  for (const key of ['AI_HUB_CODEX_BIN', 'AI_HUB_DSH_BIN', 'AI_HUB_DEMO_MODE', 'AI_HUB_APP_HTML',
+    'AI_HUB_PERSONA', 'AI_HUB_EXTRA_PATHS']) delete env[key];
   const child = spawn('bash', [START_SCRIPT, `--data_dir=${dataDir}`], {
     env,
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -506,9 +508,7 @@ async function checkUsageAndRedaction(HubDatabase, config, runDshInspect) {
     db.updateRunTokens(codex.id, 0, 0);
     assert.equal(db.getRunDetail(codex.id).run.usage_state, 'reported');
     db.appendLog(codex.id, 'stdout', SECRET_FIXTURES.slice(0, -1).join('\n'));
-    db.appendLog(codex.id, 'stderr', '-----BEGIN RSA PRIVATE KEY-----');
-    db.appendLog(codex.id, 'stderr', 'private-material');
-    db.appendLog(codex.id, 'stderr', '-----END RSA PRIVATE KEY-----');
+    for (const line of SECRET_FIXTURES.at(-1).split('\n')) db.appendLog(codex.id, 'stderr', line);
     db.appendLog(codex.id, 'stderr', 'visible after PEM');
     const secretText = SECRET_FIXTURES.join('\n');
     db.finishRun(codex.id, { status: 'failed', summary: secretText, errorText: secretText, outputText: secretText });
@@ -690,16 +690,246 @@ async function checkMcpStartupBackfill(HubDatabase) {
   console.log('✓ Startup usage backfill runs on the primary MCP instance');
 }
 
+function checkPlatformConfig({ DEFAULT_CONFIG, getPlatformExtraPaths, getEnhancedPath, loadConfig, saveConfig, probeAllClis }) {
+  const configDir = path.join(TMP_DIR, 'platform-config');
+  const configPath = path.join(configDir, 'config.json');
+  const localBin = path.join(os.homedir(), '.local', 'bin');
+  const envBin = '/opt/hub-env/bin';
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'config.example.json'))), DEFAULT_CONFIG);
+  withTestEnv({
+    AI_HUB_PERSONA: 'neon-trio',
+    AI_HUB_EXTRA_PATHS: [envBin, 'relative', '/bad\npath', MOCK_BIN_DIR].join(path.delimiter),
+  }, () => {
+    assert.deepEqual(getPlatformExtraPaths('linux', [MOCK_BIN_DIR, 'relative']), [
+      localBin, '/usr/local/bin', path.join(os.homedir(), '.npm-global', 'bin'), MOCK_BIN_DIR, envBin,
+    ]);
+    assert.deepEqual(getPlatformExtraPaths('darwin').slice(0, 5), [
+      '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin',
+      '/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin',
+      '/opt/homebrew/bin', '/usr/local/bin', localBin,
+    ]);
+    assert.equal(loadConfig(configDir).persona, 'neon-trio');
+    const saved = saveConfig(configDir, {
+      ...loadConfig(configDir), codex: { bin: path.basename(mockCodex) }, extraPaths: [MOCK_BIN_DIR],
+    });
+    assert.equal(saved.persona, 'neon-trio');
+    const onDisk = JSON.parse(fs.readFileSync(configPath));
+    assert.equal(onDisk.persona, 'default');
+    assert.deepEqual(onDisk.extraPaths, [MOCK_BIN_DIR]);
+    const cliConfig = { ...saved, dsh: { ...saved.dsh, bin: mockDsh } };
+    assert.equal(probeAllClis(cliConfig).codex.resolvedPath, mockCodex);
+    assert.ok(getEnhancedPath(saved.extraPaths).split(path.delimiter).includes(envBin));
+  });
+  withTestEnv({ AI_HUB_PERSONA: 'invalid', AI_HUB_EXTRA_PATHS: '' }, () => {
+    const saved = loadConfig(configDir);
+    assert.equal(saved.persona, 'default');
+    const cliConfig = { ...saved, dsh: { ...saved.dsh, bin: mockDsh } };
+    assert.equal(probeAllClis(cliConfig).codex.resolvedPath, mockCodex);
+    assert.equal(probeAllClis({ ...cliConfig, extraPaths: [] }).codex.found, false);
+  });
+  const savedJson = fs.readFileSync(configPath, 'utf8');
+  for (const persona of [null, '', 'neon', 'constructor', ['default']]) {
+    assert.throws(() => saveConfig(configDir, { persona }), /persona/);
+  }
+  for (const extraPaths of [null, '/opt/hub', [''], ['relative'], ['/bad\0path'], ['/bad\x7fpath'], [42]]) {
+    assert.throws(() => saveConfig(configDir, { extraPaths }), /extraPaths/);
+  }
+  assert.equal(fs.readFileSync(configPath, 'utf8'), savedJson);
+  console.log('✓ Platform paths, CLI discovery and persona environment isolation');
+}
+
+function agentNamesAndRoles(agents) {
+  return agents.map(({ name, role }) => ({ name, role }));
+}
+
+function presetNamesAndRoles(preset) {
+  return agentNamesAndRoles(Object.values(preset));
+}
+
+function checkDatabasePersonas(HubDatabase, presets) {
+  const legacyDir = path.join(TMP_DIR, 'persona-legacy');
+  const initial = new HubDatabase(legacyDir);
+  try {
+    assert.deepEqual(agentNamesAndRoles(initial.getDashboardState().agents), presetNamesAndRoles(presets.default));
+    const customize = initial.db.prepare('UPDATE agents SET name = ?, role = ? WHERE id = ?');
+    customize.run('氖基米 (Antigravity)', 'Legacy host role', 'antigravity');
+    customize.run('Custom planner', 'Custom role', 'codex');
+    customize.run('大肥鱼 (DSH)', 'Legacy DSH role', 'dsh');
+  } finally {
+    initial.close();
+  }
+
+  const db = new HubDatabase(legacyDir);
+  const fresh = new HubDatabase(path.join(TMP_DIR, 'persona-fresh'), { persona: 'neon-trio' });
+  try {
+    assert.deepEqual(agentNamesAndRoles(fresh.getDashboardState().agents), presetNamesAndRoles(presets['neon-trio']));
+    const legacy = agentNamesAndRoles(db.getDashboardState().agents);
+    assert.deepEqual(legacy, [
+      { name: '氖基米 (Antigravity)', role: 'Legacy host role' },
+      { name: 'Custom planner', role: 'Custom role' },
+      { name: '大肥鱼 (DSH)', role: 'Legacy DSH role' },
+    ]);
+    db.syncPersona('neon-trio');
+    assert.deepEqual(agentNamesAndRoles(db.getDashboardState().agents), legacy);
+    db.updateAgentStatus('codex', { status: 'planning', currentTask: 'Ongoing work', modelLabel: 'Custom model' });
+    for (const persona of ['neon-trio', 'default']) {
+      db.syncPersona(persona, { force: true });
+      const { agents } = db.getDashboardState();
+      assert.deepEqual(agentNamesAndRoles(agents), presetNamesAndRoles(presets[persona]));
+      const codex = agents.find(({ id }) => id === 'codex');
+      assert.equal(codex.status, 'planning');
+      assert.equal(codex.current_task, 'Ongoing work');
+      assert.equal(codex.model_label, 'Custom model');
+    }
+  } finally {
+    fresh.close();
+    db.close();
+  }
+  console.log('✓ Fresh persona seeding, legacy and custom name preservation, and forced switching');
+}
+
+function checkAdapterRegistry({ ADAPTER_REGISTRY, getAdapterDescriptors }, config, clis) {
+  const expected = [
+    ['antigravity', 'host', 'agy_plan', 'host-managed', [], 'antigravity_transcript', null],
+    ['codex', 'cli', 'codex_exec', 'read-only / workspace-write', ['CODEX_', 'OPENAI_'], 'codex_jsonl', config.codex.execTimeoutSec],
+    ['dsh', 'cli', 'dsh_inspect', 'read-only (profile + Git guard)', ['DSH_', 'DEEPSEEK_'], 'dsh_session', config.dsh.timeoutSec],
+  ];
+  const descriptors = getAdapterDescriptors(config, clis);
+  assert.deepEqual(descriptors.map(({ id }) => id), expected.map(([id]) => id));
+  for (const [id, kind, capability, sandbox, envAllowPrefixes, usageSource, timeoutSec] of expected) {
+    const adapter = ADAPTER_REGISTRY[id];
+    assert.equal(adapter.id, id);
+    assert.equal(adapter.kind, kind);
+    assert.ok(adapter.capabilities.includes(capability));
+    assert.equal(adapter.sandbox, sandbox);
+    assert.deepEqual(adapter.envAllowPrefixes, envAllowPrefixes);
+    assert.equal(adapter.usageSource, usageSource);
+    const { found, version, resolvedPath, modelLabel } = clis[id];
+    assert.deepEqual(descriptors.find((entry) => entry.id === id), {
+      ...adapter, found, version, resolvedPath, modelLabel, timeoutSec,
+    });
+  }
+  console.log('✓ Adapter capabilities, sandbox, child environment, usage sources and runtime fields');
+}
+
+function checkAtomicDeploy() {
+  const deployDir = path.join(TMP_DIR, 'deploy');
+  const target = path.join(deployDir, 'plugin target');
+  const script = path.join(REPO_ROOT, 'scripts', 'deploy.mjs');
+  const options = { env: { ...process.env, AI_HUB_DEPLOY_DIR: target }, encoding: 'utf8' };
+  const runDeploy = (...args) => spawnSync(process.execPath, [...args, script], options);
+  const initialDeploy = runDeploy();
+  assert.equal(initialDeploy.status, 0, initialDeploy.stderr);
+  const manifest = fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'));
+  const bundleFiles = fs.readdirSync(path.join(PLUGIN_ROOT, 'dist'));
+  const assertInstalledBundle = () => {
+    assert.deepEqual(fs.readFileSync(path.join(target, 'plugin.json')), manifest);
+    assert.deepEqual(fs.readdirSync(path.join(target, 'dist')), bundleFiles);
+    for (const file of bundleFiles) {
+      assert.deepEqual(fs.readFileSync(path.join(target, 'dist', file)), fs.readFileSync(path.join(PLUGIN_ROOT, 'dist', file)));
+    }
+    assert.deepEqual(fs.readdirSync(deployDir), ['plugin target']);
+  };
+  assertInstalledBundle();
+
+  const data = path.join(target, 'data');
+  fs.mkdirSync(data);
+  const dbFile = path.join(data, 'hub.sqlite');
+  const obsolete = path.join(target, 'obsolete-module');
+  fs.writeFileSync(dbFile, 'persistent data');
+  fs.writeFileSync(obsolete, 'old version');
+  const originalInode = fs.statSync(dbFile).ino;
+  const failureHook = path.join(TMP_DIR, 'deploy-failure.mjs');
+  fs.writeFileSync(failureHook, `
+import fs from 'node:fs';
+const renameSync = fs.renameSync;
+fs.renameSync = (from, to) => {
+  if (process.env.AI_HUB_TEST_DEPLOY_FAILURE === 'cutover' && to === process.env.AI_HUB_DEPLOY_DIR
+      && from.startsWith(to + '.staging-')) {
+    throw new Error('Simulated cutover failure');
+  }
+  return renameSync(from, to);
+};
+const rmSync = fs.rmSync;
+fs.rmSync = (file, options) => {
+  if (process.env.AI_HUB_TEST_DEPLOY_FAILURE === 'cleanup' && file.startsWith(process.env.AI_HUB_DEPLOY_DIR + '.bak-')) {
+    throw new Error('Simulated cleanup failure');
+  }
+  return rmSync(file, options);
+};
+`);
+  for (const phase of ['cutover', 'cleanup']) {
+    options.env.AI_HUB_TEST_DEPLOY_FAILURE = phase;
+    const failed = runDeploy('--import', pathToFileURL(failureHook).href);
+    assert.equal(failed.status, 1, failed.stderr);
+    assert.ok(failed.stderr.includes(`Simulated ${phase} failure`));
+    assert.equal(fs.readFileSync(obsolete, 'utf8'), 'old version');
+    assert.equal(fs.statSync(dbFile).ino, originalInode);
+    assertInstalledBundle();
+  }
+
+  const upgrade = runDeploy();
+  assert.equal(upgrade.status, 0, upgrade.stderr);
+  assert.equal(fs.existsSync(obsolete), false);
+  assert.equal(fs.statSync(dbFile).ino, originalInode);
+  assert.equal(fs.readFileSync(dbFile, 'utf8'), 'persistent data');
+  assertInstalledBundle();
+
+  const missingBuild = path.join(TMP_DIR, 'deploy-no-manifest', 'scripts', 'deploy.mjs');
+  fs.mkdirSync(path.dirname(missingBuild), { recursive: true });
+  fs.mkdirSync(path.join(path.dirname(missingBuild), '..', 'build-plugin'));
+  fs.copyFileSync(script, missingBuild);
+  const missingManifest = spawnSync(process.execPath, [missingBuild], options);
+  assert.equal(missingManifest.status, 1, missingManifest.stderr);
+  assert.match(missingManifest.stderr, /build-plugin\/plugin\.json not found/);
+  assertInstalledBundle();
+  console.log('✓ Atomic deployment, upgrade data preservation and rollback with no staging or backup leftovers');
+}
+
+function checkReleaseGate() {
+  const runCheck = (root) => spawnSync(process.execPath, [path.join(root, 'scripts', 'release-check.mjs')], { encoding: 'utf8' });
+  const result = runCheck(REPO_ROOT);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /Release checks passed for v2\.0\.0/);
+
+  const fixture = path.join(TMP_DIR, 'release-fixture');
+  fs.mkdirSync(fixture);
+  for (const name of ['scripts', 'src', 'plugin', 'package.json', '.gitignore', 'LICENSE', 'config.example.json']) {
+    fs.cpSync(path.join(REPO_ROOT, name), path.join(fixture, name), { recursive: true });
+  }
+  fs.cpSync(path.join(PLUGIN_ROOT, 'dist'), path.join(fixture, 'build-plugin', 'dist'), { recursive: true });
+  fs.rmSync(path.join(fixture, 'build-plugin', 'dist', 'adapters.mjs'));
+  const packagePath = path.join(fixture, 'package.json');
+  const pkg = JSON.parse(fs.readFileSync(packagePath));
+  fs.writeFileSync(packagePath, JSON.stringify({ ...pkg, version: '0.0.0' }));
+  const personalPath = ['', 'home', 'synthetic-user', 'bin'].join('/');
+  fs.writeFileSync(path.join(fixture, 'plugin', 'invalid-example.md'), [personalPath, ...SECRET_FIXTURES.slice(0, 2), SECRET_FIXTURES.at(-1)].join('\n'));
+  const rejected = runCheck(fixture);
+  assert.equal(rejected.status, 1, rejected.stderr);
+  assert.match(rejected.stderr, /package\.json: version must equal APP_VERSION/);
+  assert.match(rejected.stderr, /README\.md: required release file is missing/);
+  assert.match(rejected.stderr, /adapters\.mjs: build artifact is missing/);
+  assert.match(rejected.stderr, /invalid-example\.md:1: hard-coded personal home path/);
+  for (const line of [2, 3, 4, 6]) assert.ok(rejected.stderr.includes(`invalid-example.md:${line}: potential credential or private key`));
+  assert.ok(!rejected.stderr.includes(SECRET_FIXTURES[0]));
+  console.log('✓ Release gate accepts the staged build and rejects mismatched metadata, missing files and leak patterns');
+}
+
 async function runModuleGuards() {
   const fromBuild = (name) => import(pathToFileURL(path.join(PLUGIN_ROOT, 'dist', `${name}.mjs`)).href);
-  const [{ HubDatabase, ConflictError }, { DEFAULT_CONFIG, loadConfig, saveConfig, probeAllClis },
+  const [{ HubDatabase, ConflictError }, configModule,
     { runCodex, runDshInspect, runCodexReview, validateExtraArgs }, { buildSafeChildEnv, redactSecrets },
-    { APP_VERSION }, collectors] =
-    await Promise.all(['db', 'config', 'runners', 'security', 'version', 'usage-collectors'].map(fromBuild));
+    { APP_VERSION }, collectors, adapters] =
+    await Promise.all(['db', 'config', 'runners', 'security', 'version', 'usage-collectors', 'adapters'].map(fromBuild));
+  const { DEFAULT_CONFIG, loadConfig, saveConfig, probeAllClis } = configModule;
   await fromBuild('dispatch');
-  assert.equal(APP_VERSION, '1.8.0');
+  assert.equal(APP_VERSION, '2.0.0');
   assert.equal(JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'))).version, APP_VERSION);
   console.log(`✓ Staged plugin v${APP_VERSION} and dispatch module loaded from ${PLUGIN_ROOT}`);
+  checkPlatformConfig(configModule);
+  checkDatabasePersonas(HubDatabase, adapters.PERSONA_PRESETS);
+  checkAtomicDeploy();
+  checkReleaseGate();
 
   withTestEnv({
     CODEX_HOME: '/fake/codex', OPENAI_API_KEY: 'codex-test', DSH_PROFILE: 'headless', DEEPSEEK_API_KEY: 'dsh-test',
@@ -848,6 +1078,7 @@ async function runModuleGuards() {
   config.codex.bin = mockCodex;
   config.dsh.bin = mockDsh;
   const first = probeAllClis(config);
+  checkAdapterRegistry(adapters, config, first);
   const invocations = fs.readFileSync(SPAWN_LOG, 'utf8');
   assert.equal(probeAllClis(config), first);
   assert.equal(fs.readFileSync(SPAWN_LOG, 'utf8'), invocations);
@@ -861,8 +1092,9 @@ async function runModuleGuards() {
   if (SKIP_HTTP_CHECK) {
     const { startHttpServer, getSessionToken } = await fromBuild('http-server');
     const { createDispatcher } = await fromBuild('dispatch');
-    const httpDb = new HubDatabase(path.join(TMP_DIR, 'http-guard'));
-    const httpConfig = { ...config, concurrency: DEFAULT_CONFIG.concurrency, httpPort: 29889 };
+    const httpDataDir = path.join(TMP_DIR, 'http-guard');
+    const httpDb = new HubDatabase(httpDataDir);
+    let httpConfig = saveConfig(httpDataDir, { ...config, concurrency: DEFAULT_CONFIG.concurrency, httpPort: 29889 });
     const getConfig = () => httpConfig;
     const dispatch = createDispatcher({ db: httpDb, getConfig });
     const originalListen = http.Server.prototype.listen;
@@ -878,7 +1110,7 @@ async function runModuleGuards() {
         return this;
       };
       service = await startHttpServer({
-        db: httpDb, dataDir: configDir, getConfig, dispatch,
+        db: httpDb, dataDir: httpDataDir, getConfig, dispatch, setConfig: (updated) => { httpConfig = updated; },
         getDashboardHtmlPath: () => path.join(PLUGIN_ROOT, 'dist', 'dashboard.html'),
       });
       assert.deepEqual(attemptedPorts, [29889, 29890]);
@@ -892,10 +1124,10 @@ async function runModuleGuards() {
       assert.equal(snapshots, 0);
       const token = getSessionToken();
       assert.match(token, /^[a-f0-9]{64}$/);
-      const authPath = path.join(configDir, 'hub-auth.json');
+      const authPath = path.join(httpDataDir, 'hub-auth.json');
       assert.equal(JSON.parse(fs.readFileSync(authPath, 'utf8')).token, token);
       assert.equal(fs.statSync(authPath).mode & 0o777, 0o600);
-      checkWaitRunWithoutListener(configDir, service.port, token);
+      checkWaitRunWithoutListener(httpDataDir, service.port, token);
       const request = (method, url, body, headers = { 'x-ai-hub-token': token }) => new Promise((resolve) => {
         const req = Readable.from(Array.isArray(body) ? body : body ? [JSON.stringify(body)] : []);
         Object.assign(req, { method, url, headers: { host: '127.0.0.1:29890', ...headers } });
@@ -914,7 +1146,7 @@ async function runModuleGuards() {
       const page = await request('GET', '/', null, {});
       assert.equal(page.headers['Set-Cookie'], `ai_hub_session=${token}; HttpOnly; SameSite=Strict; Path=/`);
       assert.ok(page.body.includes(`<meta name="ai-hub-token" content="${token}"></head>`));
-      for (const [method, route] of [['GET', '/api/state'], ['GET', '/api/events'], ['POST', '/api/dispatch']]) {
+      for (const [method, route] of [['GET', '/api/state'], ['GET', '/api/adapters'], ['GET', '/api/events'], ['POST', '/api/dispatch']]) {
         const denied = await request(method, route, null, {});
         assert.equal(denied.status, 401);
         assert.equal(denied.body.code, 'AUTH_REQUIRED');
@@ -932,6 +1164,21 @@ async function runModuleGuards() {
       assert.equal((await request('GET', '/api/state', null, cookie)).status, 200);
       assert.equal((await request('POST', '/api/dispatch', {}, cookie)).status, 401);
       const bearer = { authorization: `Bearer ${token}`, origin: 'http://localhost:29890', host: 'localhost' };
+      const adapterResponse = await request('GET', '/api/adapters', null, bearer);
+      assert.equal(adapterResponse.status, 200);
+      assert.deepEqual(adapterResponse.body, {
+        adapters: adapters.getAdapterDescriptors(httpConfig, probeAllClis(httpConfig)),
+        personaPresets: adapters.PERSONA_PRESETS,
+      });
+      const updatedPersona = await request('POST', '/api/config', { persona: 'neon-trio', extraPaths: [MOCK_BIN_DIR] });
+      assert.equal(updatedPersona.status, 200);
+      assert.deepEqual(updatedPersona.body.adapters, adapterResponse.body.adapters);
+      assert.deepEqual(updatedPersona.body.config.extraPaths, [MOCK_BIN_DIR]);
+      assert.deepEqual(agentNamesAndRoles(updatedPersona.body.agents), presetNamesAndRoles(adapters.PERSONA_PRESETS['neon-trio']));
+      assert.equal((await request('POST', '/api/config', { persona: 'invalid' })).status, 400);
+      const resetPersona = await request('POST', '/api/config', { persona: 'default' });
+      assert.equal(resetPersona.status, 200);
+      assert.deepEqual(agentNamesAndRoles(resetPersona.body.agents), presetNamesAndRoles(adapters.PERSONA_PRESETS.default));
       assert.equal((await request('GET', '/api/usage?window=7d', null, bearer)).body.totals.total_runs, 0);
       assert.equal((await request('GET', '/api/usage?window=bad')).status, 400);
       const large = await request('POST', '/api/dispatch', [Buffer.alloc(1048576), Buffer.from('x')]);
@@ -1047,7 +1294,7 @@ async function runTests() {
     // 1. Handshake
     const init = await call('initialize', { protocolVersion: '2025-03-26', clientInfo: { name: 'verify', version: '1.0' } });
     assert.equal(init.serverInfo.name, 'ai-hub');
-    assert.equal(init.serverInfo.version, '1.8.0');
+    assert.equal(init.serverInfo.version, '2.0.0');
     assert.equal(init.protocolVersion, '2025-03-26');
     for (const protocolVersion of ['2024-11-05', '2025-06-18', '2025-11-25', '2099-01-01', undefined]) {
       const response = await call('initialize', { protocolVersion });
@@ -1074,6 +1321,9 @@ async function runTests() {
     assert.equal(appOnly.length, 8);
     assert.ok(appOnly.some((tool) => tool.name === 'app_get_contract'), 'app_get_contract must exist');
     assert.ok(appOnly.some((tool) => tool.name === 'app_backfill_usage'), 'app_backfill_usage must exist');
+    const configSchema = appOnly.find((tool) => tool.name === 'app_update_config').inputSchema.properties;
+    assert.deepEqual(configSchema.persona.enum, ['default', 'neon-trio']);
+    assert.deepEqual(configSchema.extraPaths, { type: 'array', items: { type: 'string' } });
     for (const tool of appOnly) assert.deepEqual(tool._meta.ui.visibility, ['app']);
 
     // 3. Resources read (single-file MCP App HTML)
@@ -1141,19 +1391,31 @@ async function runTests() {
     assert.ok(initSnap.structuredContent.config.dsh.timeoutSec >= 600, 'Default DSH timeout must be >= 600s');
     assert.ok(initSnap.structuredContent.config.codex.planTimeoutSec >= 600, 'Default Codex plan timeout must be >= 600s');
     assert.ok(initSnap.structuredContent.config.codex.execTimeoutSec >= 1200, 'Default Codex exec timeout must be >= 1200s');
+    const { agents, personaPresets, adapters } = initSnap.structuredContent;
+    assert.deepEqual(agentNamesAndRoles(agents), presetNamesAndRoles(personaPresets.default));
+    assert.deepEqual(adapters.map(({ id }) => id), ['antigravity', 'codex', 'dsh']);
 
     const cfgRes = await call('tools/call', {
       name: 'app_update_config',
       arguments: {
-        codex: { bin: mockCodex, planTimeoutSec: 720 },
+        codex: { bin: path.basename(mockCodex), planTimeoutSec: 720 },
         dsh: { bin: mockDsh, timeoutSec: 750 },
         demoMode: false,
+        persona: 'neon-trio',
+        extraPaths: [MOCK_BIN_DIR],
       },
     });
     assert.equal(cfgRes.structuredContent.clis.codex.found, true);
     assert.equal(cfgRes.structuredContent.clis.dsh.found, true);
     assert.equal(cfgRes.structuredContent.config.dsh.timeoutSec, 750);
     assert.equal(cfgRes.structuredContent.config.codex.planTimeoutSec, 720);
+    assert.deepEqual(agentNamesAndRoles(cfgRes.structuredContent.agents), presetNamesAndRoles(personaPresets['neon-trio']));
+    assert.deepEqual(cfgRes.structuredContent.config.extraPaths, [MOCK_BIN_DIR]);
+    assert.equal(cfgRes.structuredContent.adapters.find(({ id }) => id === 'codex').resolvedPath, mockCodex);
+    assert.equal(cfgRes.structuredContent.adapters.find(({ id }) => id === 'dsh').timeoutSec, 750);
+    const defaultPersona = await call('tools/call', { name: 'app_update_config', arguments: { persona: 'default' } });
+    assert.deepEqual(agentNamesAndRoles(defaultPersona.structuredContent.agents), presetNamesAndRoles(personaPresets.default));
+    console.log('✓ MCP snapshot adapter metadata, persona switching and configured runner search paths');
 
     // 6. Real child-process execution for DSH read-only inspection
     const dshRes = await call('tools/call', {
@@ -1296,13 +1558,16 @@ async function runTests() {
       const healthRes = await get('/health', {});
       assert.equal(healthRes.status, 200);
       assert.equal(healthRes.headers.get('access-control-allow-origin'), null);
-      assert.deepEqual(await healthRes.json(), { ok: true, service: 'ai-hub', version: '1.8.0' });
+      assert.deepEqual(await healthRes.json(), { ok: true, service: 'ai-hub', version: '2.0.0' });
       const stateRes = await get('/api/state');
       const stateJson = await stateRes.json();
       assert.equal(stateJson.metrics.totalRuns, 7);
       assert.equal(stateJson.metrics.perAgent.antigravity.totalRuns, 1);
       assert.equal(stateJson.httpUrl, baseUrl);
       assert.deepEqual(stateJson.usage7d, usage);
+      const adapterResponse = await get('/api/adapters');
+      assert.equal(adapterResponse.status, 200);
+      assert.deepEqual(await adapterResponse.json(), { adapters: stateJson.adapters, personaPresets: stateJson.personaPresets });
       assert.ok(!Object.hasOwn(stateJson.contracts[0], 'content'));
       const contract = ctrRes.structuredContent.contract;
       assert.deepEqual(await (await get(`/api/contracts/${contract.id}`)).json(),
@@ -1320,6 +1585,7 @@ async function runTests() {
         await get('/api/state', {}),
         await get('/api/state', { Authorization: `Bearer ${'0'.repeat(64)}` }),
         await get('/api/events', {}),
+        await get('/api/adapters', {}),
         await fetch(`${baseUrl}/api/dispatch`, { method: 'POST', body: '{}' }),
         await fetch(`${baseUrl}/api/dispatch`, { method: 'POST', body: '{}', headers: { Cookie: cookie } }),
       ]) {
@@ -1349,11 +1615,56 @@ async function runTests() {
       assert.equal((await get('/api/state', { Cookie: cookie })).status, 200);
       assert.equal((await get('/api/state', { 'X-AI-Hub-Token': auth.token, Origin: baseUrl })).status, 200);
 
-      const tooLarge = await fetch(`${baseUrl}/api/dispatch`, {
-        method: 'POST', headers: authHeaders, body: ' '.repeat(1024 * 1024 + 1),
+      const tooLarge = await new Promise((resolve, reject) => {
+        let settled = false;
+        const finish = (fn, val) => {
+          if (settled) return;
+          settled = true;
+          fn(val);
+        };
+        const req = http.request(
+          {
+            hostname: '127.0.0.1',
+            port,
+            path: '/api/dispatch',
+            method: 'POST',
+            headers: { ...authHeaders, 'Content-Type': 'application/json', 'Transfer-Encoding': 'chunked' },
+          },
+          (res) => {
+            let body = '';
+            res.on('data', (c) => (body += c.toString('utf8')));
+            res.on('end', () => finish(resolve, {
+              status: res.statusCode,
+              connection: res.headers.connection,
+              json: () => Promise.resolve(JSON.parse(body)),
+            }));
+          }
+        );
+        req.setTimeout(5000, () => {
+          req.destroy();
+          finish(reject, new Error('413 check timed out'));
+        });
+        req.on('error', (err) => {
+          if (err.code === 'EPIPE' || err.code === 'ECONNRESET') return;
+          finish(reject, err);
+        });
+        const chunk = Buffer.alloc(64 * 1024, 0x20);
+        let remaining = 1024 * 1024 + 1;
+        const pump = () => {
+          while (remaining > 0 && !req.destroyed && !settled) {
+            const slice = remaining >= chunk.length ? chunk : chunk.subarray(0, remaining);
+            remaining -= slice.length;
+            if (!req.write(slice)) {
+              req.once('drain', pump);
+              return;
+            }
+          }
+          if (remaining === 0 && !req.destroyed && !settled) req.end();
+        };
+        pump();
       });
       assert.equal(tooLarge.status, 413);
-      assert.equal(tooLarge.headers.get('connection'), 'close');
+      assert.equal(tooLarge.connection, 'close');
       assert.deepEqual(await tooLarge.json(), { error: 'Payload too large', code: 'PAYLOAD_TOO_LARGE' });
       console.log('✓ Live HTTP auth and headers, contracts and usage API, oversized request response');
 
