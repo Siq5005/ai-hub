@@ -170,8 +170,11 @@ function writeDshFixture(dir, workdir, session, entries, compressed = true) {
   const encoded = `--${path.resolve(workdir).replace(/^\/+|\/+$/g, '').replaceAll('/', '-')}--`;
   const file = path.join(dir, encoded, `session-${session}`, `session.v4.jsonl${compressed ? '.zstd' : ''}`);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const jsonl = entries.map((entry) => typeof entry === 'string' ? entry : JSON.stringify(entry)).join('\n');
-  fs.writeFileSync(file, compressed ? zstdCompressSync(Buffer.from(jsonl)) : jsonl);
+  const lines = entries.map((entry) => `${typeof entry === 'string' ? entry : JSON.stringify(entry)}\n`);
+  const payload = compressed
+    ? Buffer.concat(lines.map((line) => zstdCompressSync(Buffer.from(line))))
+    : lines.join('');
+  fs.writeFileSync(file, payload);
   return file;
 }
 

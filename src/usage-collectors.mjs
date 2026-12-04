@@ -23,13 +23,31 @@ function stat(file) {
   }
 }
 
+function decompressZstdAllFrames(bytes) {
+  const parts = [];
+  let offset = 0;
+  while (offset < bytes.length) {
+    try {
+      const { buffer, engine } = zstdDecompressSync(bytes.subarray(offset), { info: true });
+      if (buffer?.length) parts.push(buffer);
+      const consumed = engine?.bytesWritten || 0;
+      if (consumed <= 0) break;
+      offset += consumed;
+    } catch {
+      // A session interrupted mid-write may leave one truncated trailing frame; keep prior frames.
+      break;
+    }
+  }
+  return Buffer.concat(parts);
+}
+
 function* readEvents(file, earliestMtime) {
   const info = stat(file);
   if (!info?.isFile() || info.mtimeMs < earliestMtime) return;
   let contents;
   try {
     const bytes = fs.readFileSync(file);
-    contents = (file.endsWith('.zstd') ? zstdDecompressSync(bytes) : bytes).toString('utf8');
+    contents = (file.endsWith('.zstd') ? decompressZstdAllFrames(bytes) : bytes).toString('utf8');
   } catch {
     return;
   }
