@@ -1,0 +1,64 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as esbuild from 'esbuild';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const ROOT = path.resolve(__dirname, '..');
+const DIST = path.join(ROOT, 'dist');
+const STAGE_PLUGIN = path.join(ROOT, 'build-plugin');
+const SERVER_FILES = ['config.mjs', 'db.mjs', 'runners.mjs', 'dispatch.mjs', 'http-server.mjs', 'mcp-server.mjs', 'wait-run.mjs'];
+
+async function build() {
+  fs.mkdirSync(DIST, { recursive: true });
+
+  // 1. Bundle MCP App UI into single self-contained HTML
+  const bundled = await esbuild.build({
+    entryPoints: [path.join(ROOT, 'src', 'ui', 'dashboard.js')],
+    bundle: true,
+    format: 'esm',
+    minify: true,
+    charset: 'utf8',
+    write: false,
+    target: ['es2022'],
+  });
+  const jsCode = bundled.outputFiles[0].text;
+  const cssCode = fs.readFileSync(path.join(ROOT, 'src', 'ui', 'dashboard.css'), 'utf8');
+  const template = fs.readFileSync(path.join(ROOT, 'src', 'ui', 'template.html'), 'utf8');
+
+  const html = template
+    .replace('/* __INLINE_CSS__ */', () => cssCode)
+    .replace('/* __INLINE_JS__ */', () => jsCode.replace(/<\/script>/gi, '<\\/script>'));
+
+  const htmlOut = path.join(DIST, 'dashboard.html');
+  fs.writeFileSync(htmlOut, html, 'utf8');
+
+  // 2. Copy server modules into dist/
+  for (const file of SERVER_FILES) {
+    fs.copyFileSync(path.join(ROOT, 'src', file), path.join(DIST, file));
+  }
+  fs.chmodSync(path.join(DIST, 'mcp-server.mjs'), 0o755);
+  fs.chmodSync(path.join(DIST, 'wait-run.mjs'), 0o755);
+
+  // 3. Stage full plugin bundle locally in build-plugin/
+  fs.rmSync(STAGE_PLUGIN, { recursive: true, force: true });
+  fs.cpSync(path.join(ROOT, 'plugin'), STAGE_PLUGIN, { recursive: true, force: true });
+  const stagedDist = path.join(STAGE_PLUGIN, 'dist');
+  fs.mkdirSync(stagedDist, { recursive: true });
+  for (const file of [...SERVER_FILES, 'dashboard.html']) {
+    fs.copyFileSync(path.join(DIST, file), path.join(stagedDist, file));
+  }
+  fs.chmodSync(path.join(STAGE_PLUGIN, 'dist', 'mcp-server.mjs'), 0o755);
+  fs.chmodSync(path.join(STAGE_PLUGIN, 'dist', 'wait-run.mjs'), 0o755);
+  fs.chmodSync(path.join(STAGE_PLUGIN, 'bin', 'start-server.sh'), 0o755);
+
+  const sizeKb = (Buffer.byteLength(html, 'utf8') / 1024).toFixed(1);
+  console.log(`[ai-hub] Built single-file dashboard (${sizeKb} KB) -> ${htmlOut}`);
+  console.log(`[ai-hub] Staged plugin bundle -> ${STAGE_PLUGIN}`);
+}
+
+build().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

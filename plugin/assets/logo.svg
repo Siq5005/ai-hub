@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#6366f1"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="104" height="104" rx="26" fill="url(#bg)"/>
+  <!-- Cat ears -->
+  <path d="M36 52 L42 30 L58 44 Z" fill="#ffffff"/>
+  <path d="M92 52 L86 30 L70 44 Z" fill="#ffffff"/>
+  <!-- Cat head / hub core -->
+  <ellipse cx="64" cy="64" rx="28" ry="23" fill="#ffffff"/>
+  <!-- Eyes -->
+  <circle cx="53" cy="62" r="4" fill="#0f172a"/>
+  <circle cx="75" cy="62" r="4" fill="#0f172a"/>
+  <!-- Whisker / orchestration nodes -->
+  <circle cx="32" cy="94" r="6" fill="#fde047"/>
+  <circle cx="64" cy="98" r="6" fill="#4ade80"/>
+  <circle cx="96" cy="94" r="6" fill="#f472b6"/>
+  <path d="M48 82 L35 90 M64 87 L64 92 M80 82 L93 90" stroke="#ffffff" stroke-width="3" stroke-linecap="round"/>
+</svg>
