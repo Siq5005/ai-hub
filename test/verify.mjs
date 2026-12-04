@@ -3,18 +3,29 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { EventEmitter, once } from 'node:events';
+import { DatabaseSync } from 'node:sqlite';
 import http from 'node:http';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Readable } from 'node:stream';
 
-const PLUGIN_ROOT = path.resolve(process.env.AI_HUB_TEST_PLUGIN_ROOT || path.join(os.homedir(), '.gemini', 'config', 'plugins', 'ai-hub'));
+const PLUGIN_ROOT = path.resolve(process.env.AI_HUB_TEST_PLUGIN_ROOT || fileURLToPath(new URL('../build-plugin', import.meta.url)));
 const START_SCRIPT = path.join(PLUGIN_ROOT, 'bin', 'start-server.sh');
 const SKIP_HTTP_CHECK = process.env.AI_HUB_SKIP_HTTP_CHECK === '1';
-const TMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-hub-test-'));
+const TMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-hub test-'));
 const SPAWN_LOG = path.join(TMP_DIR, 'cli-invocations');
 const RELEASE_CODEX = path.join(TMP_DIR, 'release-codex');
 const DATA_DIR = path.join(TMP_DIR, 'data');
+const SECRET_FIXTURES = [
+  'sk-' + 'abc123_-'.repeat(4),
+  'ghp_' + 'a1'.repeat(15),
+  'AIza' + 'a1_-'.repeat(7),
+  'AKIA' + 'AB01'.repeat(4),
+  'Bearer ' + 'abc.def_-1234567890',
+  '-----BEGIN RSA PRIVATE KEY-----\nprivate-material\n-----END RSA PRIVATE KEY-----',
+];
+const shellArg = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 fs.writeFileSync(SPAWN_LOG, '');
 
 // Create mock codex & dsh executables to verify real child-process execution & JSONL token parsing
@@ -25,7 +36,7 @@ const mockCodex = path.join(MOCK_BIN_DIR, 'mock-codex');
 fs.writeFileSync(
   mockCodex,
   `#!/usr/bin/env bash
-printf 'codex\n' >> "\${AI_HUB_VERIFY_SPAWN_LOG:?}"
+printf 'codex\n' >> ${shellArg(SPAWN_LOG)}
 if [ "$1" = "--version" ]; then echo "codex-cli 6.2-sol-mock"; exit 0; fi
 SUBCMD=""
 OUT_FILE=""
@@ -33,9 +44,10 @@ HAS_SKIP_GIT="no"
 HAS_RESUME_ID="no"
 SANDBOX=""
 HAS_WORKTREE="no"
+ALL_ARGS="$*"
 if [[ "$*" == *HOLD_CODEX_TEST* ]]; then
   for ((attempt = 0; attempt < 100; attempt++)); do
-    if [ -f "\${AI_HUB_VERIFY_RELEASE_CODEX:?}" ]; then break; fi
+    if [ -f ${shellArg(RELEASE_CODEX)} ]; then break; fi
     sleep 0.1
   done
 fi
@@ -50,7 +62,13 @@ while [ $# -gt 0 ]; do
 done
 echo '{"type":"thread.started","thread_id":"thr_mock_987654","message":"starting codex"}'
 echo '{"type":"item.completed","item":{"text":"Processed '"$SUBCMD"' successfully"}}'
-echo '{"type":"turn.completed","usage":{"input_tokens":1234,"output_tokens":456}}'
+if [[ "$ALL_ARGS" == *NO_USAGE_TEST* ]]; then
+  echo '{"type":"turn.completed","usage":{}}'
+elif [[ "$ALL_ARGS" == *ZERO_USAGE_TEST* ]]; then
+  echo '{"type":"turn.completed","usage":{"input_tokens":0,"output_tokens":0}}'
+else
+  echo '{"type":"turn.completed","usage":{"input_tokens":1234,"output_tokens":456}}'
+fi
 if [ -n "$OUT_FILE" ]; then
   if [ "$SUBCMD" = "review" ]; then
     printf "## Mock Codex L2 Review\\n- [BLOCKING] Missing auth check on /api/pay\\n- [SUGGESTION] Add index\\n- skip_git_repo_check=%s\\nBLOCKED\\n" "$HAS_SKIP_GIT" > "$OUT_FILE"
@@ -70,7 +88,7 @@ const mockDsh = path.join(MOCK_BIN_DIR, 'mock-dsh');
 fs.writeFileSync(
   mockDsh,
   `#!/usr/bin/env bash
-printf 'dsh\n' >> "\${AI_HUB_VERIFY_SPAWN_LOG:?}"
+printf 'dsh\n' >> ${shellArg(SPAWN_LOG)}
 if [ "$1" = "--version" ]; then echo "dsh 4.1-flash-mock"; exit 0; fi
 if echo "$*" | grep -q "ASYNC_WAIT_TEST"; then
   echo "Simulating 2s async scan..." >&2
@@ -130,13 +148,293 @@ function startMcpClient(port) {
   return { child, call };
 }
 
+function withTestEnv(values, check) {
+  const previous = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]));
+  Object.assign(process.env, values);
+  try {
+    return check();
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+function checkDbMigration(HubDatabase) {
+  const dataDir = path.join(TMP_DIR, 'legacy');
+  fs.mkdirSync(dataDir);
+  const dbPath = path.join(dataDir, 'hub.sqlite');
+  const legacy = new DatabaseSync(dbPath);
+  legacy.exec(`
+    CREATE TABLE runs (
+      id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, status TEXT NOT NULL, started_at INTEGER NOT NULL,
+      finished_at INTEGER, duration_ms INTEGER DEFAULT 0, tokens_in INTEGER DEFAULT 0, error_text TEXT
+    );
+    INSERT INTO runs (id, agent_id, status, started_at, tokens_in) VALUES
+      ('old-host', 'antigravity', 'succeeded', unixepoch() * 1000, 0),
+      ('old-cli', 'codex', 'succeeded', unixepoch() * 1000, 12),
+      ('old-active', 'dsh', 'running', unixepoch() * 1000, 0);
+  `);
+  legacy.close();
+  const lockPath = path.join(dataDir, 'hub.lock');
+  assert.throws(() => new HubDatabase(dataDir), /tokens_out/);
+  assert.equal(fs.existsSync(lockPath), false);
+  const repaired = new DatabaseSync(dbPath);
+  assert.equal(repaired.prepare('PRAGMA user_version').get().user_version, 0);
+  assert.ok(!repaired.prepare('PRAGMA table_info(runs)').all().some(({ name }) => name === 'execution_kind'));
+  repaired.exec('ALTER TABLE runs ADD COLUMN tokens_out INTEGER DEFAULT 0');
+  repaired.close();
+
+  const activeOwner = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+  try {
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: activeOwner.pid, startedAt: Date.now() }));
+    const secondary = new HubDatabase(dataDir);
+    try {
+      assert.equal(secondary.isPrimaryOwner, false);
+      assert.equal(secondary.db.prepare('PRAGMA user_version').get().user_version, 1);
+      assert.deepEqual(secondary.db.prepare(`
+        SELECT id, status, execution_kind, usage_state, source, thread_id FROM runs ORDER BY id
+      `).all().map((row) => Object.values(row)), [
+        ['old-active', 'running', 'legacy_unknown', 'unknown', 'mcp', ''],
+        ['old-cli', 'succeeded', 'legacy_unknown', 'reported', 'mcp', ''],
+        ['old-host', 'succeeded', 'host', 'unknown', 'mcp', ''],
+      ]);
+    } finally {
+      secondary.close();
+    }
+    assert.equal(JSON.parse(fs.readFileSync(lockPath)).pid, activeOwner.pid);
+  } finally {
+    activeOwner.kill();
+  }
+  return once(activeOwner, 'exit').then(() => {
+    const primary = new HubDatabase(dataDir);
+    try {
+      assert.equal(primary.isPrimaryOwner, true);
+      assert.equal(JSON.parse(fs.readFileSync(lockPath)).pid, process.pid);
+      const recovered = primary.db.prepare("SELECT * FROM runs WHERE id = 'old-active'").get();
+      assert.equal(recovered.status, 'failed');
+      assert.match(recovered.error_text, /服务重启/);
+    } finally {
+      primary.close();
+    }
+    assert.equal(fs.existsSync(lockPath), false);
+    console.log('✓ SQLite migration rollback, historical classification, live-lock preservation and stale-lock takeover');
+  });
+}
+
+async function checkConcurrentDbOpen() {
+  const dir = path.join(TMP_DIR, 'concurrent-db');
+  const moduleUrl = pathToFileURL(path.join(PLUGIN_ROOT, 'dist', 'db.mjs')).href;
+  const script = `
+    import { HubDatabase } from ${JSON.stringify(moduleUrl)};
+    await new Promise((resolve) => process.stdin.once('data', resolve));
+    const db = new HubDatabase(process.argv[1]);
+    if (db.isPrimaryOwner) db.createRun({ agentId: 'codex', action: 'codex_exec', title: 'Running', prompt: '' });
+    console.log(JSON.stringify(db.isPrimaryOwner));
+    process.stdin.resume();
+    process.stdin.once('end', () => db.close());
+  `;
+  const workers = Array.from({ length: 4 }, () => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', script, dir], { stdio: 'pipe' });
+    const lines = readline.createInterface({ input: child.stdout });
+    let stderr = '';
+    child.stderr.setEncoding('utf8').on('data', (chunk) => { stderr += chunk; });
+    const exited = once(child, 'close');
+    const opened = Promise.race([
+      once(lines, 'line', { signal: AbortSignal.timeout(10000) }).then(([line]) => JSON.parse(line)),
+      exited.then(([code]) => { throw new Error(`Concurrent SQLite worker exited (${code}) ${stderr}`); }),
+    ]);
+    return { child, exited, opened };
+  });
+  try {
+    for (const { child } of workers) child.stdin.write('open');
+    assert.equal((await Promise.all(workers.map(({ opened }) => opened))).filter(Boolean).length, 1);
+    const db = new DatabaseSync(path.join(dir, 'hub.sqlite'), { readOnly: true });
+    try {
+      assert.equal(db.prepare("SELECT count(*) AS runs FROM runs WHERE status = 'running'").get().runs, 1);
+    } finally {
+      db.close();
+    }
+  } finally {
+    for (const { child } of workers) child.stdin.end();
+    await Promise.all(workers.map(({ exited }) => exited));
+  }
+  assert.equal(fs.existsSync(path.join(dir, 'hub.lock')), false);
+  console.log('✓ Concurrent first opens elect one SQLite owner and preserve its running task');
+}
+
+async function checkUsageAndRedaction(HubDatabase, config, runDshInspect) {
+  const db = new HubDatabase(path.join(TMP_DIR, 'usage-guard'));
+  const add = (agentId, action) => db.createRun({ agentId, action, title: 'Test run', prompt: 'Test' });
+  try {
+    const codex = add('codex', 'codex_plan');
+    const host = db.syncOrchestratorStatus({ status: 'running', currentTask: 'Host execution' }).run;
+    db.syncOrchestratorStatus({ status: 'idle' });
+    assert.equal(host.execution_kind, 'host');
+    assert.equal(host.source, 'host');
+    db.updateRunTokens(codex.id, undefined, '');
+    assert.equal(db.getRunDetail(codex.id).run.usage_state, 'unknown');
+    db.updateRunTokens(codex.id, 0, 0);
+    assert.equal(db.getRunDetail(codex.id).run.usage_state, 'reported');
+    db.appendLog(codex.id, 'stdout', SECRET_FIXTURES.slice(0, -1).join('\n'));
+    db.appendLog(codex.id, 'stderr', '-----BEGIN RSA PRIVATE KEY-----');
+    db.appendLog(codex.id, 'stderr', 'private-material');
+    db.appendLog(codex.id, 'stderr', '-----END RSA PRIVATE KEY-----');
+    db.appendLog(codex.id, 'stderr', 'visible after PEM');
+    const secretText = SECRET_FIXTURES.join('\n');
+    db.finishRun(codex.id, { status: 'failed', summary: secretText, errorText: secretText, outputText: secretText });
+    const detail = db.getRunDetail(codex.id);
+    assert.deepEqual(detail.logs.map(({ line }) => line), [
+      '[REDACTED]\n'.repeat(4) + '[REDACTED]', '[REDACTED]', 'visible after PEM',
+    ]);
+    for (const text of [detail.run.summary, detail.run.error_text, detail.run.output_text]) {
+      assert.equal(text, SECRET_FIXTURES.map(() => '[REDACTED]').join('\n'));
+    }
+
+    const gitDir = path.join(TMP_DIR, 'git-guard');
+    fs.mkdirSync(gitDir);
+    execFileSync('git', ['init', '-q', gitDir]);
+    assert.equal((await runDshInspect({ db, config, workdir: gitDir, prompt: 'Read-only check' })).readonly_ok, 1);
+    const demoConfig = { ...config, demoMode: true, dsh: { ...config.dsh, bin: path.join(TMP_DIR, 'missing-dsh') } };
+    const demo = await runDshInspect({ db, config: demoConfig, workdir: TMP_DIR, prompt: 'Demo' });
+    assert.equal(demo.execution_kind, 'demo');
+    assert.ok(demo.tokens_in > 0);
+
+    const old = add('codex', 'codex_exec');
+    db.db.prepare('UPDATE runs SET started_at = ? WHERE id = ?').run(Date.now() - 8 * 86400000, old.id);
+    db.finishRun(old.id, { status: 'timeout', tokensIn: 12, tokensOut: 34 });
+    const report = db.getUsageReport({});
+    assert.deepEqual(report.totals, {
+      total_runs: 3, delegated_runs: 2, delegation_ratio: 2 / 3, succeeded: 2, failed: 1, timeout: 0,
+      cancelled: 0, tokens_in: 0, tokens_out: 0, usage_reported: 1, usage_unknown: 2, demo_runs: 1,
+    });
+    const dsh = report.by_agent.find(({ agent_id }) => agent_id === 'dsh');
+    assert.equal(dsh.tokens_in, null);
+    assert.equal(dsh.tokens_out, null);
+    const codexUsage = report.by_agent.find(({ agent_id }) => agent_id === 'codex');
+    assert.equal(codexUsage.tokens_in, 0);
+    assert.equal(codexUsage.tokens_out, 0);
+    assert.deepEqual(db.getUsageReport({ window: '24h' }).totals, report.totals);
+    const all = db.getUsageReport({ window: 'all' }).totals;
+    assert.equal(all.tokens_in, 12);
+    assert.equal(all.tokens_out, 34);
+    assert.equal(all.timeout, 1);
+    assert.deepEqual(db.getUsageReport({ window: '30d' }).totals, all);
+    assert.throws(() => db.getUsageReport({ window: '5d' }), /Invalid usage window/);
+
+    const content = '接口契约'.repeat(100);
+    const contract = db.upsertContract({ title: 'Contract', content });
+    const snapshot = db.getDashboardState();
+    assert.deepEqual(snapshot.usage7d, report);
+    assert.deepEqual(snapshot.contracts.map((row) => ({ ...row })), [{
+      id: contract.id, title: 'Contract', status: 'aligned', file_path: '',
+      preview: content.slice(0, 240), content_length: content.length,
+      created_at: contract.created_at, updated_at: contract.updated_at,
+    }]);
+    assert.equal(db.getContract(contract.id).content, content);
+    console.log('✓ Secret redaction before persistence, reported zero, true usage windows, demo isolation and compact contracts');
+  } finally {
+    db.close();
+  }
+}
+
+function checkWaitRunWithoutListener(dataDir, port, token) {
+  const preload = path.join(TMP_DIR, 'mock-wait-http.mjs');
+  const run = {
+    id: 'simulated-run', status: 'succeeded', agent_id: 'dsh', action: 'dsh_inspect', title: 'Simulated wait',
+    readonly_ok: null, findings_count: 0, output_text: 'Wait completed from the SSE event',
+  };
+  fs.writeFileSync(preload, `
+    import assert from 'node:assert/strict';
+    import { EventEmitter } from 'node:events';
+    import http from 'node:http';
+    import { Readable } from 'node:stream';
+    const run = ${JSON.stringify(run)};
+    const seen = [];
+    http.get = (options, callback) => {
+      assert.equal(options.port, ${port});
+      assert.equal(options.headers.Authorization, 'Bearer ' + process.env.VERIFY_WAIT_TOKEN);
+      seen.push(options.path);
+      const isSse = options.path === '/api/events';
+      const response = Readable.from([isSse
+        ? 'event: run_finished\\ndata: ' + JSON.stringify(run) + '\\n\\n'
+        : JSON.stringify({ run: { id: run.id, status: 'running' } })]);
+      response.statusCode = 200;
+      const request = new EventEmitter();
+      request.destroy = () => response.destroy();
+      queueMicrotask(() => callback(response));
+      return request;
+    };
+    process.once('exit', () => assert.deepEqual(seen, ['/api/runs/simulated-run', '/api/events']));
+  `);
+  const waitScript = path.join(PLUGIN_ROOT, 'dist', 'wait-run.mjs');
+  const env = { ...process.env, AI_HUB_DATA_DIR: dataDir };
+  delete env.AI_HUB_TOKEN;
+  for (const [expected, args, envToken] of [
+    [token, [], undefined],
+    ['1'.repeat(64), [], '1'.repeat(64)],
+    ['2'.repeat(64), ['--token', '2'.repeat(64)], '1'.repeat(64)],
+  ]) {
+    const waitEnv = { ...env, VERIFY_WAIT_TOKEN: expected };
+    if (envToken) waitEnv.AI_HUB_TOKEN = envToken;
+    const output = execFileSync(process.execPath, ['--import', pathToFileURL(preload).href, waitScript,
+      '--timeout', '3', ...args, run.id], { env: waitEnv, encoding: 'utf8', timeout: 5000 });
+    assert.match(output, /Wait completed from the SSE event/);
+  }
+  console.log('✓ wait-run uses file, environment and explicit tokens for authenticated run lookup and SSE');
+}
+
 async function runModuleGuards() {
   const fromBuild = (name) => import(pathToFileURL(path.join(PLUGIN_ROOT, 'dist', `${name}.mjs`)).href);
-  const [{ HubDatabase }, { DEFAULT_CONFIG, loadConfig, saveConfig, probeAllClis }, { runCodex, runDshInspect, runCodexReview }] =
-    await Promise.all([fromBuild('db'), fromBuild('config'), fromBuild('runners')]);
+  const [{ HubDatabase }, { DEFAULT_CONFIG, loadConfig, saveConfig, probeAllClis },
+    { runCodex, runDshInspect, runCodexReview, validateExtraArgs }, { buildSafeChildEnv, redactSecrets }, { APP_VERSION }] =
+    await Promise.all(['db', 'config', 'runners', 'security', 'version'].map(fromBuild));
   await fromBuild('dispatch');
-  assert.equal(JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'))).version, '1.6.0');
-  console.log(`✓ Staged plugin v1.6.0 and dispatch module loaded from ${PLUGIN_ROOT}`);
+  assert.equal(APP_VERSION, '1.7.0');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'))).version, APP_VERSION);
+  console.log(`✓ Staged plugin v${APP_VERSION} and dispatch module loaded from ${PLUGIN_ROOT}`);
+
+  withTestEnv({
+    CODEX_HOME: '/fake/codex', OPENAI_API_KEY: 'codex-test', DSH_PROFILE: 'headless', DEEPSEEK_API_KEY: 'dsh-test',
+    AWS_ACCESS_KEY_ID: 'aws-test', GITHUB_TOKEN: 'github-test', ANTHROPIC_API_KEY: 'anthropic-test',
+    GEMINI_API_KEY: 'gemini-test', AI_HUB_TOKEN: 'hub-test', NODE_OPTIONS: '--trace-warnings',
+    HTTPS_PROXY: 'http://proxy.example', SSL_CERT_FILE: '/fake/cert',
+  }, () => {
+    const codex = buildSafeChildEnv('codex', '/safe/path');
+    const dsh = buildSafeChildEnv('dsh');
+    const probe = buildSafeChildEnv('probe');
+    assert.equal(codex.CODEX_HOME, '/fake/codex');
+    assert.equal(codex.OPENAI_API_KEY, 'codex-test');
+    assert.equal(codex.PATH, '/safe/path');
+    assert.equal(dsh.DSH_PROFILE, 'headless');
+    assert.equal(dsh.DEEPSEEK_API_KEY, 'dsh-test');
+    assert.equal(dsh.PATH, process.env.PATH);
+    for (const env of [codex, dsh, probe]) {
+      assert.equal(env.SSL_CERT_FILE, '/fake/cert');
+      assert.equal(env.HTTPS_PROXY, 'http://proxy.example');
+      for (const key of ['AWS_ACCESS_KEY_ID', 'GITHUB_TOKEN', 'GEMINI_API_KEY', 'ANTHROPIC_API_KEY', 'AI_HUB_TOKEN', 'NODE_OPTIONS']) {
+        assert.equal(env[key], undefined, key);
+      }
+    }
+    for (const key of ['CODEX_HOME', 'OPENAI_API_KEY']) assert.ok(!(key in dsh) && !(key in probe));
+    for (const key of ['DSH_PROFILE', 'DEEPSEEK_API_KEY']) assert.ok(!(key in codex) && !(key in probe));
+  });
+  for (const secret of SECRET_FIXTURES) assert.equal(redactSecrets(`prefix ${secret} suffix`), 'prefix [REDACTED] suffix');
+  const allowedArgs = ['-c', 'model_reasoning_effort=high'];
+  assert.deepEqual(validateExtraArgs('codex', allowedArgs), allowedArgs);
+  for (const args of [['-s', 'read-only'], ['-a', 'never'], ['-C/tmp'], ['-o=output'], ['-pprofile'],
+    ['--ask-for-approval=never'], ['--full-auto'], ['--profile', 'mine'],
+    ['-c', 'sandbox_mode=danger-full-access'], ['--config=approval_policy=never']]) {
+    assert.throws(() => validateExtraArgs('codex', args), /extraArgs/);
+  }
+  console.log('✓ Child environment allowlists, credential patterns and runner argument boundaries');
+  await checkDbMigration(HubDatabase);
+  await checkConcurrentDbOpen();
+
+  const configWithMocks = { ...DEFAULT_CONFIG, codex: { ...DEFAULT_CONFIG.codex, bin: mockCodex },
+    dsh: { ...DEFAULT_CONFIG.dsh, bin: mockDsh } };
+  await checkUsageAndRedaction(HubDatabase, configWithMocks, runDshInspect);
 
   const db = new HubDatabase(path.join(TMP_DIR, 'db-guard'));
   try {
@@ -162,7 +460,7 @@ async function runModuleGuards() {
     assert.equal(db.getDashboardState().agents.find((agent) => agent.id === 'codex').current_run_id, run.id);
     console.log('✓ Terminal rows, events, tokens, thread IDs and concurrent agent state');
 
-    const config = { ...DEFAULT_CONFIG, codex: { ...DEFAULT_CONFIG.codex, bin: mockCodex }, dsh: { ...DEFAULT_CONFIG.dsh, bin: mockDsh } };
+    const config = configWithMocks;
     const invocations = fs.readFileSync(SPAWN_LOG, 'utf8');
     for (const runner of [runCodex, runCodexReview, runDshInspect]) {
       for (const workdir of [path.join(TMP_DIR, 'missing'), mockCodex, '', null]) {
@@ -181,13 +479,38 @@ async function runModuleGuards() {
     assert.equal(fs.readFileSync(SPAWN_LOG, 'utf8'), invocations);
     assert.equal(db.getDashboardState().metrics.totalRuns, 2);
     console.log('✓ Direct runners reject invalid directories and unsafe extraArgs before spawning or creating runs');
+    const effortConfig = { ...config, codex: { ...config.codex, extraArgs: allowedArgs } };
+    for (const [prompt, usageState] of [['NO_USAGE_TEST', 'unknown'], ['ZERO_USAGE_TEST', 'reported']]) {
+      for (const runner of [runCodex, runCodexReview]) {
+        const finished = await runner({ db, config: effortConfig, workdir: TMP_DIR, prompt });
+        assert.equal(finished.status, 'succeeded');
+        assert.equal(finished.usage_state, usageState);
+        assert.equal(finished.tokens_in, 0);
+        assert.equal(finished.tokens_out, 0);
+      }
+    }
+    console.log('✓ Codex plan and review distinguish absent JSONL usage from explicitly reported zero');
   } finally {
-    db.db.close();
+    db.close();
   }
 
   const configDir = path.join(TMP_DIR, 'config-guard');
   const cfgPath = path.join(configDir, 'config.json');
   saveConfig(configDir, { codex: { bin: '/disk/codex' }, dsh: { bin: '/disk/dsh' } });
+  const originalConfig = fs.readFileSync(cfgPath, 'utf8');
+  for (const httpPort of [1, 1023, 65536, 1024.5, '1024', null]) {
+    assert.throws(() => saveConfig(configDir, { httpPort }), /httpPort/);
+  }
+  for (const extraArgs of [null, '-s', ['-s', 'read-only'], ['-c', 'sandbox_mode=danger-full-access']]) {
+    assert.throws(() => saveConfig(configDir, { codex: { extraArgs } }), /extraArgs/);
+  }
+  assert.equal(fs.readFileSync(cfgPath, 'utf8'), originalConfig);
+  for (const httpPort of [1024, 65535]) {
+    saveConfig(configDir, { httpPort, codex: { extraArgs: allowedArgs } });
+    const saved = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    assert.equal(saved.httpPort, httpPort);
+    assert.deepEqual(saved.codex.extraArgs, allowedArgs);
+  }
   const previousEnv = process.env.AI_HUB_CODEX_BIN;
   process.env.AI_HUB_CODEX_BIN = mockCodex;
   try {
@@ -203,7 +526,7 @@ async function runModuleGuards() {
     assert.equal(onDisk.codex.modelLabel, 'Saved');
     assert.equal(onDisk.codex.unwanted, undefined);
     assert.equal(onDisk.unrelated, undefined);
-    assert.equal(onDisk.httpPort, DEFAULT_CONFIG.httpPort);
+    assert.equal(onDisk.httpPort, 1234);
     assert.equal(onDisk.enableHttpServer, true);
     assert.deepEqual(onDisk.concurrency, { codex: 3, dsh: 4 });
     assert.deepEqual(fs.readdirSync(configDir), ['config.json']);
@@ -227,13 +550,14 @@ async function runModuleGuards() {
   console.log('✓ Atomic config save, field whitelist, environment isolation and CLI probe cache invalidation');
 
   if (SKIP_HTTP_CHECK) {
-    const { startHttpServer } = await fromBuild('http-server');
+    const { startHttpServer, getSessionToken } = await fromBuild('http-server');
     const { createDispatcher } = await fromBuild('dispatch');
     const httpDb = new HubDatabase(path.join(TMP_DIR, 'http-guard'));
     const httpConfig = { ...config, concurrency: DEFAULT_CONFIG.concurrency, httpPort: 29889 };
     const getConfig = () => httpConfig;
     const dispatch = createDispatcher({ db: httpDb, getConfig });
     const originalListen = http.Server.prototype.listen;
+    const exitListeners = process.listeners('exit');
     const attemptedPorts = [];
     let service;
     try {
@@ -244,23 +568,68 @@ async function runModuleGuards() {
           : this.emit('listening'));
         return this;
       };
-      service = await startHttpServer({ db: httpDb, dataDir: configDir, getConfig, dispatch });
+      service = await startHttpServer({
+        db: httpDb, dataDir: configDir, getConfig, dispatch,
+        getDashboardHtmlPath: () => path.join(PLUGIN_ROOT, 'dist', 'dashboard.html'),
+      });
       assert.deepEqual(attemptedPorts, [29889, 29890]);
       assert.equal(service.port, 29890);
+      assert.deepEqual(process.listeners('exit').slice(1), exitListeners,
+        'Auth cleanup must run before the owner releases the data directory');
       let snapshots = 0;
       const buildSnapshot = httpDb.getDashboardState.bind(httpDb);
       httpDb.getDashboardState = () => { snapshots += 1; return buildSnapshot(); };
       httpDb.emit('state_changed', { reason: 'test' });
       assert.equal(snapshots, 0);
-      const request = (method, url, body) => new Promise((resolve) => {
-        const req = Readable.from(body ? [JSON.stringify(body)] : []);
-        Object.assign(req, { method, url, headers: { host: '127.0.0.1:29890' } });
+      const token = getSessionToken();
+      assert.match(token, /^[a-f0-9]{64}$/);
+      const authPath = path.join(configDir, 'hub-auth.json');
+      assert.equal(JSON.parse(fs.readFileSync(authPath, 'utf8')).token, token);
+      assert.equal(fs.statSync(authPath).mode & 0o777, 0o600);
+      checkWaitRunWithoutListener(configDir, service.port, token);
+      const request = (method, url, body, headers = { 'x-ai-hub-token': token }) => new Promise((resolve) => {
+        const req = Readable.from(Array.isArray(body) ? body : body ? [JSON.stringify(body)] : []);
+        Object.assign(req, { method, url, headers: { host: '127.0.0.1:29890', ...headers } });
         const res = {
-          writeHead(status) { this.status = status; },
-          end(data) { resolve({ status: this.status, body: JSON.parse(data) }); },
+          writeHead(status, responseHeaders) { Object.assign(this, { status, headers: responseHeaders }); },
+          end(data, sent) {
+            sent?.();
+            const isJson = this.headers['Content-Type'].startsWith('application/json');
+            resolve({ status: this.status, headers: this.headers, body: isJson ? JSON.parse(data) : data, destroyed: req.destroyed });
+          },
         };
         service.server.emit('request', req, res);
       });
+      const health = await request('GET', '/health', null, {});
+      assert.deepEqual(health.body, { ok: true, service: 'ai-hub', version: APP_VERSION });
+      const page = await request('GET', '/', null, {});
+      assert.equal(page.headers['Set-Cookie'], `ai_hub_session=${token}; HttpOnly; SameSite=Strict; Path=/`);
+      assert.ok(page.body.includes(`<meta name="ai-hub-token" content="${token}"></head>`));
+      for (const [method, route] of [['GET', '/api/state'], ['GET', '/api/events'], ['POST', '/api/dispatch']]) {
+        const denied = await request(method, route, null, {});
+        assert.equal(denied.status, 401);
+        assert.equal(denied.body.code, 'AUTH_REQUIRED');
+        assert.equal(denied.headers['Access-Control-Allow-Origin'], undefined);
+      }
+      for (const [header, value, error] of [
+        ['origin', 'https://evil.example', 'Forbidden origin'],
+        ['host', '127.0.0.1:29889', 'Forbidden host'],
+      ]) {
+        const denied = await request('GET', '/health', null, { [header]: value });
+        assert.equal(denied.status, 403);
+        assert.deepEqual(denied.body, { error, code: 'FORBIDDEN' });
+      }
+      const cookie = { cookie: `other=test; ai_hub_session=${token}` };
+      assert.equal((await request('GET', '/api/state', null, cookie)).status, 200);
+      assert.equal((await request('POST', '/api/dispatch', {}, cookie)).status, 401);
+      const bearer = { authorization: `Bearer ${token}`, origin: 'http://localhost:29890', host: 'localhost' };
+      assert.equal((await request('GET', '/api/usage?window=7d', null, bearer)).body.totals.total_runs, 0);
+      assert.equal((await request('GET', '/api/usage?window=bad')).status, 400);
+      const large = await request('POST', '/api/dispatch', [Buffer.alloc(1048576), Buffer.from('x')]);
+      assert.equal(large.status, 413);
+      assert.equal(large.headers.Connection, 'close');
+      assert.deepEqual(large.body, { error: 'Payload too large', code: 'PAYLOAD_TOO_LARGE' });
+      assert.equal(large.destroyed, true);
       assert.equal((await request('GET', '/api/state')).body.httpUrl, 'http://127.0.0.1:29890');
       const invocations = fs.readFileSync(SPAWN_LOG, 'utf8');
       for (const body of [{ kind: 'unknown' }, { workdir: path.join(TMP_DIR, 'missing') }]) {
@@ -292,12 +661,42 @@ async function runModuleGuards() {
         await Promise.allSettled([first.promise, isolated?.promise]);
       }
       assert.equal((await dispatch('codex_exec', { prompt: 'released', workdir: alias }).promise).status, 'succeeded');
+      const contract = httpDb.upsertContract({ title: 'Simulated contract', content: 'full contract' });
+      assert.equal((await request('GET', `/api/contracts/${contract.id}`)).body.content, 'full contract');
+      const stream = new EventEmitter();
+      const frames = [];
+      stream.writeHead = (status, headers) => {
+        assert.equal(status, 200);
+        assert.equal(headers['Access-Control-Allow-Origin'], undefined);
+      };
+      stream.write = (frame) => frames.push(frame);
+      const req = Readable.from([]);
+      Object.assign(req, { method: 'GET', url: '/api/events', headers: { host: 'localhost:29890', ...cookie } });
+      service.server.emit('request', req, stream);
+      const beforeBurst = snapshots;
+      const run = httpDb.createRun({ agentId: 'codex', action: 'codex_plan', title: 'SSE', prompt: 'SSE' });
+      httpDb.appendLog(run.id, 'stdout', 'first');
+      httpDb.appendLog(run.id, 'stdout', 'second');
+      httpDb.finishRun(run.id, { status: 'succeeded' });
+      assert.equal(snapshots, beforeBurst);
+      assert.deepEqual(frames.map((frame) => frame.split('\n', 1)[0]), ['event: state', 'event: run_started', 'event: run_finished']);
+      await new Promise((resolve) => setTimeout(resolve, 170));
+      assert.equal(snapshots, beforeBurst + 1);
+      assert.match(frames[3], /event: log[\s\S]*"line":"first"[\s\S]*event: log[\s\S]*"line":"second"/);
+      assert.match(frames[4], /^event: state\n/);
+      assert.ok(!JSON.parse(frames[4].split('\n')[1].slice(6)).contracts[0].content);
+      stream.emit('close');
+      service.close();
+      service = undefined;
+      assert.equal(getSessionToken(), null);
+      assert.equal(fs.existsSync(authPath), false);
+      console.log('✓ HTTP auth, oversized stream disconnect and SSE debounce with immediate run lifecycle events');
       console.log('✓ HTTP routing, fallback port and idle SSE guard with simulated listener events');
       console.log('✓ HTTP rejection, shared concurrency, canonical write lock, worktree and lock release with simulated transport');
     } finally {
       http.Server.prototype.listen = originalListen;
       service?.close();
-      httpDb.db.close();
+      httpDb.close();
     }
   }
 }
@@ -306,11 +705,11 @@ async function runTests() {
   const blocker = http.createServer((_req, res) => res.writeHead(503).end());
   let child;
   try {
-    process.env.AI_HUB_VERIFY_SPAWN_LOG = SPAWN_LOG;
-    process.env.AI_HUB_VERIFY_RELEASE_CODEX = RELEASE_CODEX;
     await runModuleGuards();
     fs.mkdirSync(DATA_DIR);
-    fs.writeFileSync(path.join(DATA_DIR, 'config.json'), JSON.stringify({ codex: { bin: mockCodex }, dsh: { bin: mockDsh } }));
+    fs.writeFileSync(path.join(DATA_DIR, 'config.json'), JSON.stringify({
+      codex: { bin: mockCodex }, dsh: { bin: mockDsh }, enableHttpServer: !SKIP_HTTP_CHECK,
+    }));
     if (!SKIP_HTTP_CHECK) {
       await new Promise((resolve, reject) => blocker.once('error', reject).listen(0, '127.0.0.1', resolve));
     }
@@ -322,7 +721,13 @@ async function runTests() {
     // 1. Handshake
     const init = await call('initialize', { protocolVersion: '2025-03-26', clientInfo: { name: 'verify', version: '1.0' } });
     assert.equal(init.serverInfo.name, 'ai-hub');
-    assert.equal(init.serverInfo.version, '1.6.0');
+    assert.equal(init.serverInfo.version, '1.7.0');
+    assert.equal(init.protocolVersion, '2025-03-26');
+    for (const protocolVersion of ['2024-11-05', '2025-06-18', '2025-11-25', '2099-01-01', undefined]) {
+      const response = await call('initialize', { protocolVersion });
+      const supported = ['2024-11-05', '2025-06-18', '2025-11-25'].includes(protocolVersion);
+      assert.equal(response.protocolVersion, supported ? protocolVersion : '2025-11-25');
+    }
 
     // 2. Tools list & MCP App metadata check
     const { tools } = await call('tools/list');
@@ -330,9 +735,11 @@ async function runTests() {
     assert.ok(openTool, 'open_ai_hub tool must exist');
     assert.equal(openTool._meta.ui.resourceUri, 'ui://ai-hub/dashboard.html');
     assert.equal(openTool._meta['com.google.antigravity/ui'].entrypoints.length, 2);
+    assert.deepEqual(tools.find((tool) => tool.name === 'hub_get_usage').inputSchema.properties.window.enum, ['24h', '7d', '30d', 'all']);
 
     const appOnly = tools.filter((tool) => tool.name.startsWith('app_'));
-    assert.equal(appOnly.length, 6);
+    assert.equal(appOnly.length, 7);
+    assert.ok(appOnly.some((tool) => tool.name === 'app_get_contract'), 'app_get_contract must exist');
     for (const tool of appOnly) assert.deepEqual(tool._meta.ui.visibility, ['app']);
 
     // 3. Resources read (single-file MCP App HTML)
@@ -343,6 +750,8 @@ async function runTests() {
     assert.ok(html.includes('<!DOCTYPE html>'), 'Valid HTML');
     assert.ok(html.includes('toggle-aux-pane'), 'Includes file deep-link handler');
     assert.ok(html.includes('三家协作实时拓扑'), 'Includes live topology UI');
+    assert.ok(html.includes('真实用量与省额度看板'), 'Includes real usage & delegation analytics UI');
+    assert.ok(html.includes('X-AI-Hub-Token'), 'Includes browser auth header');
     assert.ok(html.length < 10 * 1024 * 1024, 'Under 10 MiB limit');
 
     // 4. Sync Antigravity status (creates live run, updates log, then finishes cleanly on idle) & create shared contract
@@ -376,6 +785,8 @@ async function runTests() {
     assert.equal(syncDoneRes.structuredContent.agent.status, 'idle');
     assert.equal(syncDoneRes.structuredContent.runAction, 'finished');
     assert.equal(syncDoneRes.structuredContent.run.status, 'succeeded');
+    assert.equal(syncDoneRes.structuredContent.run.execution_kind, 'host');
+    assert.equal(syncDoneRes.structuredContent.run.source, 'host');
 
     const agyLogs = await call('tools/call', { name: 'app_get_run_logs', arguments: { run_id: agyRunId } });
     assert.ok(agyLogs.structuredContent.logs.length >= 3, 'Antigravity run must record start/update/finish logs');
@@ -416,7 +827,10 @@ async function runTests() {
     });
     assert.equal(dshRes.structuredContent.run.status, 'succeeded');
     assert.equal(dshRes.structuredContent.run.findings_count, 2);
-    assert.equal(dshRes.structuredContent.run.readonly_ok, 1);
+    assert.equal(dshRes.structuredContent.run.readonly_ok, null);
+    assert.equal(dshRes.structuredContent.run.execution_kind, 'cli');
+    assert.equal(dshRes.structuredContent.run.usage_state, 'unknown');
+    assert.match(dshRes.structuredContent.run.output_text, /未校验（非 Git 目录）/);
 
     // 7. Real child-process execution for Codex double-blind plan (thread_id + token parsing + -o output)
     const codexRes = await call('tools/call', {
@@ -426,6 +840,8 @@ async function runTests() {
     assert.equal(codexRes.structuredContent.run.status, 'succeeded');
     assert.equal(codexRes.structuredContent.run.tokens_in, 1234);
     assert.equal(codexRes.structuredContent.run.tokens_out, 456);
+    assert.equal(codexRes.structuredContent.run.usage_state, 'reported');
+    assert.equal(codexRes.structuredContent.run.source, 'mcp');
     assert.equal(codexRes.structuredContent.run.thread_id, 'thr_mock_987654');
     assert.ok(codexRes.structuredContent.run.output_text.includes('POST /api/items'));
     assert.ok(codexRes.structuredContent.run.output_text.includes('skip_git_repo_check=yes'), 'codex exec must pass --skip-git-repo-check');
@@ -513,6 +929,16 @@ async function runTests() {
       assert.match(response.structuredContent.error, message);
     };
     const prompt = 'Dispatch guard';
+    const usage = (await tool('hub_get_usage', { window: '7d' })).structuredContent;
+    assert.equal(usage.window, '7d');
+    assert.deepEqual(usage.totals, {
+      total_runs: 7, delegated_runs: 6, delegation_ratio: 6 / 7, succeeded: 6, failed: 0, timeout: 0,
+      cancelled: 1, tokens_in: 4 * 1234, tokens_out: 4 * 456, usage_reported: 4, usage_unknown: 3, demo_runs: 0,
+    });
+    assert.deepEqual((await tool('hub_get_usage', {})).structuredContent, usage);
+    assert.equal(usage.by_agent.find(({ agent_id }) => agent_id === 'dsh').tokens_in, null);
+    await checkToolError('hub_get_usage', { window: null }, /Invalid usage window/);
+    assert.equal((await tool('app_get_run_logs', { run_id: activeId })).structuredContent.run.source, 'app');
     const mcpInvocations = fs.readFileSync(SPAWN_LOG, 'utf8');
     await checkToolError('app_quick_dispatch', { kind: 'unknown', prompt, workdir: TMP_DIR }, /未知派单类型/);
     await checkToolError('codex_exec_backend', { prompt, workdir: path.join(TMP_DIR, 'missing'), async: true }, /工作目录/);
@@ -522,17 +948,78 @@ async function runTests() {
 
     // 10. Decoupled HTTP telemetry endpoint verification (for CC GUI / browser)
     if (!SKIP_HTTP_CHECK) {
-      const healthRes = await fetch(`${baseUrl}/api/health`);
+      const authPath = path.join(DATA_DIR, 'hub-auth.json');
+      const auth = JSON.parse(fs.readFileSync(authPath, 'utf8'));
+      assert.equal(fs.statSync(authPath).mode & 0o777, 0o600);
+      assert.equal(auth.port, port);
+      assert.equal(auth.pid, child.pid);
+      assert.match(auth.token, /^[a-f0-9]{64}$/);
+      assert.ok(auth.updatedAt <= Date.now());
+      const authHeaders = { Authorization: `Bearer ${auth.token}` };
+      const cookie = `ai_hub_session=${auth.token}`;
+      const get = (route, headers = authHeaders) => fetch(`${baseUrl}${route}`, { headers });
+      const healthRes = await get('/health', {});
       assert.equal(healthRes.status, 200);
-      const stateRes = await fetch(`${baseUrl}/api/state`);
+      assert.equal(healthRes.headers.get('access-control-allow-origin'), null);
+      assert.deepEqual(await healthRes.json(), { ok: true, service: 'ai-hub', version: '1.7.0' });
+      const stateRes = await get('/api/state');
       const stateJson = await stateRes.json();
       assert.equal(stateJson.metrics.totalRuns, 7);
       assert.equal(stateJson.metrics.perAgent.antigravity.totalRuns, 1);
       assert.equal(stateJson.httpUrl, baseUrl);
-      const pageRes = await fetch(`${baseUrl}/`);
+      assert.deepEqual(stateJson.usage7d, usage);
+      assert.ok(!Object.hasOwn(stateJson.contracts[0], 'content'));
+      const contract = ctrRes.structuredContent.contract;
+      assert.deepEqual(await (await get(`/api/contracts/${contract.id}`)).json(), contract);
+      assert.equal((await get('/api/contracts/missing')).status, 404);
+      assert.deepEqual(await (await get('/api/usage?window=7d')).json(), usage);
+      assert.equal((await get('/api/usage?window=30s')).status, 400);
+      const pageRes = await get('/', {});
       assert.equal(pageRes.status, 200);
+      assert.equal(pageRes.headers.get('set-cookie'), `${cookie}; HttpOnly; SameSite=Strict; Path=/`);
       const pageHtml = await pageRes.text();
       assert.ok(pageHtml.includes('AI 三家数据中台'));
+      assert.ok(pageHtml.includes(`<meta name="ai-hub-token" content="${auth.token}"></head>`));
+      for (const denied of [
+        await get('/api/state', {}),
+        await get('/api/state', { Authorization: `Bearer ${'0'.repeat(64)}` }),
+        await get('/api/events', {}),
+        await fetch(`${baseUrl}/api/dispatch`, { method: 'POST', body: '{}' }),
+        await fetch(`${baseUrl}/api/dispatch`, { method: 'POST', body: '{}', headers: { Cookie: cookie } }),
+      ]) {
+        assert.equal(denied.status, 401);
+        assert.equal(denied.headers.get('access-control-allow-origin'), null);
+        assert.deepEqual(await denied.json(), { error: 'Authentication required', code: 'AUTH_REQUIRED' });
+      }
+      const originDenied = await get('/api/state', { ...authHeaders, Origin: 'https://evil.example' });
+      assert.equal(originDenied.status, 403);
+      assert.deepEqual(await originDenied.json(), { error: 'Forbidden origin', code: 'FORBIDDEN' });
+      const hostDenied = await new Promise((resolve, reject) => {
+        import('node:http').then(({ default: http }) => {
+          const req = http.request(
+            { hostname: '127.0.0.1', port, path: '/health', method: 'GET', headers: { Host: 'evil.example' } },
+            (res) => {
+              let body = '';
+              res.on('data', (c) => (body += c.toString('utf8')));
+              res.on('end', () => resolve({ status: res.statusCode, json: () => Promise.resolve(JSON.parse(body)) }));
+            }
+          );
+          req.on('error', reject);
+          req.end();
+        }).catch(reject);
+      });
+      assert.equal(hostDenied.status, 403);
+      assert.deepEqual(await hostDenied.json(), { error: 'Forbidden host', code: 'FORBIDDEN' });
+      assert.equal((await get('/api/state', { Cookie: cookie })).status, 200);
+      assert.equal((await get('/api/state', { 'X-AI-Hub-Token': auth.token, Origin: baseUrl })).status, 200);
+
+      const tooLarge = await fetch(`${baseUrl}/api/dispatch`, {
+        method: 'POST', headers: authHeaders, body: ' '.repeat(1024 * 1024 + 1),
+      });
+      assert.equal(tooLarge.status, 413);
+      assert.equal(tooLarge.headers.get('connection'), 'close');
+      assert.deepEqual(await tooLarge.json(), { error: 'Payload too large', code: 'PAYLOAD_TOO_LARGE' });
+      console.log('✓ Live HTTP auth and headers, contracts and usage API, oversized request response');
 
       // 11. Async dispatch (async:true) + zero-polling SSE wait-run.mjs reactive wakeup test
       const asyncRes = await call('tools/call', {
@@ -543,12 +1030,17 @@ async function runTests() {
       assert.equal(asyncRes.structuredContent.status, 'running');
       const asyncRunId = asyncRes.structuredContent.run?.id;
       assert.ok(asyncRunId, 'async dispatch must return run_id immediately');
-      assert.ok(asyncRes.structuredContent.wait_cmd.includes('wait-run.mjs'), 'async dispatch must return wait_cmd');
-      assert.ok(asyncRes.structuredContent.wait_cmd.includes(`--port ${port} `), 'wait command must use fallback port');
+      const waitCmd = asyncRes.structuredContent.wait_cmd;
+      assert.ok(waitCmd.startsWith(`node "${path.join(PLUGIN_ROOT, 'dist', 'wait-run.mjs')}" --port ${port} ${asyncRunId}`));
+      assert.ok(waitCmd.endsWith(`"--data_dir=${DATA_DIR}"`), 'wait command must quote the custom data directory');
 
       const waitOut = await new Promise((resolve, reject) => {
         const waitScript = path.join(PLUGIN_ROOT, 'dist', 'wait-run.mjs');
-        const w = spawn(process.execPath, [waitScript, '--port', String(port), '--timeout', '20', asyncRunId], {
+        const env = { ...process.env, AI_HUB_DATA_DIR: DATA_DIR };
+        delete env.AI_HUB_TOKEN;
+        delete env.AI_HUB_HTTP_PORT;
+        const w = spawn(process.execPath, [waitScript, '--timeout', '20', asyncRunId], {
+          env,
           stdio: ['ignore', 'pipe', 'pipe'],
         });
         let out = '';
@@ -561,12 +1053,16 @@ async function runTests() {
         });
       });
       assert.ok(waitOut.includes('All clear after async wakeup'), 'wait-run.mjs must print full run output upon SSE finish');
+      const waitEnv = { ...process.env };
+      delete waitEnv.AI_HUB_TOKEN;
+      delete waitEnv.AI_HUB_DATA_DIR;
+      assert.match(execFileSync('bash', ['-c', waitCmd], { env: waitEnv, encoding: 'utf8', timeout: 5000 }), /All clear after async wakeup/);
       console.log('✓ HTTP port fallback, dashboard URL and zero-polling SSE wait command use the same port');
 
       const post = (route, body) => fetch(`${baseUrl}/api/${route}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'X-AI-Hub-Token': auth.token }, body: JSON.stringify(body),
       });
-      const getState = async () => (await fetch(`${baseUrl}/api/state`)).json();
+      const getState = async () => (await get('/api/state')).json();
       const checkHttpError = async (body, status, message) => {
         const response = await post('dispatch', body);
         assert.equal(response.status, status);
@@ -588,15 +1084,14 @@ async function runTests() {
       console.log('✓ MCP and HTTP reject unknown kinds and invalid workdirs without creating runs or starting CLIs');
 
       const extraArgs = ['--sandbox', 'danger-full-access'];
-      assert.equal((await post('config', { codex: { extraArgs }, dsh: { extraArgs } })).status, 200);
       invocations = fs.readFileSync(SPAWN_LOG, 'utf8');
-      await checkToolError('codex_plan_backend', { prompt, workdir: TMP_DIR }, /extraArgs/);
-      await checkToolError('app_quick_dispatch', { kind: 'codex_review', prompt, workdir: TMP_DIR }, /extraArgs/);
-      await checkHttpError({ prompt, workdir: TMP_DIR }, 400, /extraArgs/);
+      assert.equal((await post('config', { codex: { extraArgs }, dsh: { extraArgs } })).status, 400);
+      await checkToolError('app_update_config', { dsh: { extraArgs } }, /extraArgs/);
       assert.equal(fs.readFileSync(SPAWN_LOG, 'utf8'), invocations);
       assert.equal((await getState()).metrics.totalRuns, before);
+      assert.deepEqual((await getState()).config.codex.extraArgs, []);
       assert.equal((await post('config', { codex: { extraArgs: [] }, dsh: { extraArgs: [] }, concurrency: { dsh: 1 } })).status, 200);
-      console.log('✓ Unsafe configured argv is rejected by every entry point with zero CLI starts');
+      console.log('✓ HTTP and MCP config reject unsafe argv before persistence or CLI starts');
 
       const alias = path.join(TMP_DIR, 'workdir-alias');
       fs.symlinkSync(TMP_DIR, alias, 'dir');
@@ -629,6 +1124,7 @@ async function runTests() {
       assert.equal(finishedState.metrics.running, 0);
       const isolatedDetail = await tool('app_get_run_logs', { run_id: isolatedRun.id });
       assert.match(isolatedDetail.structuredContent.run.output_text, /sandbox=workspace-write worktree=yes/);
+      assert.equal(isolatedDetail.structuredContent.run.source, 'http');
       const after = await tool('codex_exec_backend', { prompt: 'Run after release', workdir: alias });
       assert.equal(after.structuredContent.run.status, 'succeeded');
       console.log('✓ Shared Codex/DSH concurrency, symlinked write-directory exclusion, worktree exemption and lock release');
@@ -638,7 +1134,13 @@ async function runTests() {
       ? '✅ AI Hub module, MCP and simulated HTTP checks passed (live HTTP skipped).'
       : '✅ All AI Hub end-to-end verification checks passed!');
   } finally {
-    child?.kill('SIGTERM');
+    if (child && child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, 'close');
+      child.kill('SIGTERM');
+      await exited;
+      assert.equal(fs.existsSync(path.join(DATA_DIR, 'hub-auth.json')), false);
+      assert.equal(fs.existsSync(path.join(DATA_DIR, 'hub.lock')), false);
+    }
     blocker.close();
     fs.rmSync(TMP_DIR, { recursive: true, force: true });
   }

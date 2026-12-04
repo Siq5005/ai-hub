@@ -4,15 +4,28 @@ import {
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
+import { APP_VERSION } from '../version.mjs';
 
 const isEmbeddedMcpApp = window.parent !== window;
+
+function getHubToken() {
+  return document.querySelector('meta[name="ai-hub-token"]')?.getAttribute('content') || '';
+}
+
+function authHeaders(extra = {}) {
+  const token = getHubToken();
+  return token ? { 'X-AI-Hub-Token': token, ...extra } : { ...extra };
+}
 
 const state = {
   tab: 'overview',
   showTopology: true,
   snapshot: null,
+  usageWindow: '7d',
+  usageReport: null,
   selectedRunId: null,
   selectedRunDetail: null,
+  expandedContracts: {},
   capabilities: {},
   statusToast: '',
   quickKind: 'dsh_inspect',
@@ -90,17 +103,26 @@ async function callBackend(toolName, args = {}) {
   }
   // Standalone browser / CC GUI HTTP mode
   if (toolName === 'app_get_dashboard_state') {
-    const r = await fetch('/api/state');
+    const r = await fetch('/api/state', { headers: authHeaders() });
     return readBackendResponse(r);
   }
   if (toolName === 'app_get_run_logs') {
-    const r = await fetch(`/api/runs/${encodeURIComponent(args.run_id)}`);
+    const r = await fetch(`/api/runs/${encodeURIComponent(args.run_id)}`, { headers: authHeaders() });
+    return readBackendResponse(r);
+  }
+  if (toolName === 'app_get_contract') {
+    const r = await fetch(`/api/contracts/${encodeURIComponent(args.id)}`, { headers: authHeaders() });
+    return readBackendResponse(r);
+  }
+  if (toolName === 'hub_get_usage') {
+    const win = encodeURIComponent(args.window || '7d');
+    const r = await fetch(`/api/usage?window=${win}`, { headers: authHeaders() });
     return readBackendResponse(r);
   }
   if (toolName === 'app_update_config') {
     const r = await fetch('/api/config', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(args),
     });
     return readBackendResponse(r);
@@ -108,17 +130,20 @@ async function callBackend(toolName, args = {}) {
   if (toolName === 'app_quick_dispatch') {
     const r = await fetch('/api/dispatch', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(args),
     });
     return readBackendResponse(r);
   }
   if (toolName === 'app_kill_run') {
-    const r = await fetch(`/api/runs/${encodeURIComponent(args.run_id)}/kill`, { method: 'POST' });
+    const r = await fetch(`/api/runs/${encodeURIComponent(args.run_id)}/kill`, {
+      method: 'POST',
+      headers: authHeaders(),
+    });
     return readBackendResponse(r);
   }
   if (toolName === 'app_clear_history') {
-    const r = await fetch('/api/clear', { method: 'POST' });
+    const r = await fetch('/api/clear', { method: 'POST', headers: authHeaders() });
     return readBackendResponse(r);
   }
   return null;
@@ -147,6 +172,9 @@ async function refreshState() {
     const snap = await callBackend('app_get_dashboard_state');
     if (snap && snap.agents) {
       state.snapshot = snap;
+      if (state.usageWindow === '7d' && snap.usage7d) {
+        state.usageReport = snap.usage7d;
+      }
       syncConfigDraft(snap);
       if (state.selectedRunId) {
         const detail = await callBackend('app_get_run_logs', { run_id: state.selectedRunId });
@@ -399,6 +427,122 @@ async function sendRunToChat(run) {
   }
 }
 
+function fmtOptionalTokens(tin, tout) {
+  if (tin === null && tout === null) return '<span class="muted">未知（未上报）</span>';
+  const total = (Number(tin) || 0) + (Number(tout) || 0);
+  return `${fmtNum(total)} <span class="muted">(${fmtNum(tin || 0)}↑ / ${fmtNum(tout || 0)}↓)</span>`;
+}
+
+function agentDisplayName(id) {
+  if (id === 'antigravity') return '🐱 氖基米';
+  if (id === 'codex') return '🐉 大肥龙';
+  if (id === 'dsh') return '🐳 大肥鱼';
+  return id;
+}
+
+async function selectUsageWindow(win) {
+  state.usageWindow = win;
+  if (win === '7d' && state.snapshot?.usage7d) {
+    state.usageReport = state.snapshot.usage7d;
+    render();
+    return;
+  }
+  render();
+  try {
+    const report = await callBackend('hub_get_usage', { window: win });
+    if (report?.totals) {
+      state.usageReport = report;
+      render();
+    }
+  } catch (err) {
+    showToast(`加载用量失败: ${err.message}`);
+  }
+}
+
+async function toggleContractDetail(id) {
+  if (state.expandedContracts[id]) {
+    delete state.expandedContracts[id];
+    render();
+    return;
+  }
+  try {
+    const detail = await callBackend('app_get_contract', { id });
+    if (detail?.content !== undefined) {
+      state.expandedContracts[id] = detail.content;
+      render();
+    }
+  } catch (err) {
+    showToast(`加载契约全文失败: ${err.message}`);
+  }
+}
+
+function renderUsageCard(snap) {
+  const report = (state.usageReport && state.usageReport.window === state.usageWindow)
+    ? state.usageReport
+    : snap.usage7d;
+  if (!report?.totals) return '';
+  const t = report.totals;
+  const pct = t.total_runs > 0 ? Math.round((t.delegation_ratio || 0) * 100) : 0;
+  const rows = (report.by_agent || [])
+    .map((g) => {
+      const rate = g.runs > 0 ? `${Math.round((g.succeeded / g.runs) * 100)}%` : '-';
+      const cov = g.runs > 0 ? `${g.usage_reported}/${g.runs}` : '0/0';
+      return `
+        <tr>
+          <td>${agentDisplayName(g.agent_id)}</td>
+          <td>${g.runs} 次</td>
+          <td>${rate}</td>
+          <td>${fmtDuration(g.avg_duration_ms)}</td>
+          <td>${fmtOptionalTokens(g.tokens_in, g.tokens_out)}</td>
+          <td>${cov}</td>
+        </tr>
+      `;
+    })
+    .join('');
+
+  const windows = [
+    ['24h', '24h'],
+    ['7d', '7 天'],
+    ['30d', '30 天'],
+    ['all', '全部'],
+  ];
+
+  return `
+    <div class="card">
+      <div class="section-title">
+        <span>真实用量与省额度看板</span>
+        <span class="window-pills">
+          ${windows.map(([w, label]) => `<button type="button" class="btn sm usage-win-btn ${state.usageWindow === w ? 'primary' : ''}" data-window="${w}">${label}</button>`).join('')}
+        </span>
+      </div>
+      <div class="delegation-bar-wrap">
+        <div class="delegation-meta">
+          <span>外援分担率（Codex + DSH / 总真实任务）</span>
+          <strong>${pct}%（${t.delegated_runs} / ${t.total_runs} 次）</strong>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" style="width:${pct}%"></div>
+        </div>
+      </div>
+      ${
+        rows
+          ? `<div class="usage-table-wrap">
+               <table class="usage-table">
+                 <thead>
+                   <tr><th>执行方</th><th>任务数</th><th>成功率</th><th>均耗</th><th>真实 Token</th><th>上报覆盖</th></tr>
+                 </thead>
+                 <tbody>${rows}</tbody>
+               </table>
+             </div>`
+          : `<div class="empty-state" style="padding:12px 0">当前时间窗口内暂无真实运行记录</div>`
+      }
+      <div class="usage-footnote">
+        统计口径：已剔除演示模式记录（${t.demo_runs || 0} 条）· 已上报用量 ${t.usage_reported} 次 / 未上报 ${t.usage_unknown} 次（未知项不估算、不造假）
+      </div>
+    </div>
+  `;
+}
+
 function renderOverview(snap) {
   const perAgent = snap.metrics?.perAgent || {};
   const clis = snap.clis || {};
@@ -497,6 +641,8 @@ function renderOverview(snap) {
       </div>
     </div>
 
+    ${renderUsageCard(snap)}
+
     <div class="card">
       <div class="section-title">
         <span>快捷派发（后台直跑）</span>
@@ -547,7 +693,7 @@ function renderRuns(snap) {
               <span>${fmtTime(r.started_at)}</span>
               <span>耗时 ${fmtDuration(r.duration_ms)}</span>
               ${r.tokens_in + r.tokens_out > 0 ? `<span>Tokens ${fmtNum(r.tokens_in + r.tokens_out)}</span>` : ''}
-              ${r.action === 'dsh_inspect' ? `<span>检出 ${r.findings_count} 条 · ${r.readonly_ok ? '只读安全' : '⚠️文件有改动'}</span>` : ''}
+              ${r.action === 'dsh_inspect' ? `<span>检出 ${r.findings_count} 条 · ${r.readonly_ok === 1 || r.readonly_ok === true ? '✅ 只读安全' : r.readonly_ok === null || r.readonly_ok === undefined ? '❔ 未校验（非Git）' : '⚠️ 文件有改动'}</span>` : ''}
               ${r.action === 'codex_review' ? `<span>${r.findings_count > 0 ? `🚫 阻断 ${r.findings_count} 条` : '✅ 0 阻断'}</span>` : ''}
               ${r.thread_id ? `<span>Thread: ${esc(r.thread_id.slice(0, 12))}</span>` : ''}
             </div>
@@ -614,22 +760,32 @@ function renderContracts(snap) {
     return `<div class="card"><div class="empty-state">暂无前后端共享接口契约。氖基米在拆解全栈需求时会自动调用 <code>hub_create_contract</code> 写入这里喵~</div></div>`;
   }
   return snap.contracts
-    .map(
-      (c) => `
+    .map((c) => {
+      const expanded = state.expandedContracts[c.id];
+      const text = expanded !== undefined ? expanded : (c.content ?? c.preview ?? '');
+      const hasMore = expanded === undefined && c.content === undefined && Number(c.content_length || 0) > String(c.preview || '').length;
+      return `
       <div class="card">
         <div class="card-header">
           <strong>📜 ${esc(c.title)}</strong>
-          <span class="badge ${esc(c.status)}">${esc(statusLabel(c.status))}</span>
+          <div style="display:flex;align-items:center;gap:6px">
+            <span class="badge ${esc(c.status)}">${esc(statusLabel(c.status))}</span>
+            ${
+              hasMore || expanded !== undefined
+                ? `<button type="button" class="btn sm btn-toggle-contract" data-contract-id="${esc(c.id)}">${expanded !== undefined ? '收起' : `展开全文 (${c.content_length} 字)`}</button>`
+                : ''
+            }
+          </div>
         </div>
         <div class="run-meta">
           <span>ID: ${esc(c.id)}</span>
           <span>更新: ${fmtTime(c.updated_at)}</span>
           ${c.file_path ? `<span>文件: ${esc(c.file_path)}</span>` : ''}
         </div>
-        <pre class="output-pre">${esc(c.content)}</pre>
+        <pre class="output-pre">${esc(text)}</pre>
       </div>
-    `
-    )
+    `;
+    })
     .join('');
 }
 
@@ -728,7 +884,7 @@ function render() {
         <div class="hub-title-group">
           <div class="cat-badge">🐱</div>
           <div>
-            <h1 class="hub-title">AI 三家数据中台</h1>
+            <h1 class="hub-title">AI 三家数据中台 <span class="version-tag">v${esc(APP_VERSION)}</span></h1>
             <div class="hub-subtitle">🐱 氖基米总控 · 🐉 大肥龙后端 · 🐳 大肥鱼只读质检</div>
           </div>
         </div>
@@ -776,6 +932,14 @@ function bindEvents() {
       e.stopPropagation();
       handleKillRun(btn.dataset.runId);
     });
+  });
+
+  document.querySelectorAll('.usage-win-btn').forEach((btn) => {
+    btn.addEventListener('click', () => selectUsageWindow(btn.dataset.window));
+  });
+
+  document.querySelectorAll('.btn-toggle-contract').forEach((btn) => {
+    btn.addEventListener('click', () => toggleContractDetail(btn.dataset.contractId));
   });
 
   document.querySelectorAll('.file-chip').forEach((btn) => {
@@ -852,7 +1016,7 @@ function bindEvents() {
 async function boot() {
   render();
   if (isEmbeddedMcpApp) {
-    mcpApp = new App({ name: 'AI 中台', version: '1.0.0' }, {});
+    mcpApp = new App({ name: 'AI 中台', version: APP_VERSION }, {});
     mcpApp.ontoolinput = ({ arguments: args }) => {
       if (args?.tab) state.tab = args.tab;
       render();
@@ -885,6 +1049,9 @@ async function boot() {
         try {
           const snap = JSON.parse(evt.data);
           state.snapshot = snap;
+          if (state.usageWindow === '7d' && snap.usage7d) {
+            state.usageReport = snap.usage7d;
+          }
           syncConfigDraft(snap);
           render();
         } catch {

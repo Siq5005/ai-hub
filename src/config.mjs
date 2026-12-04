@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
+import { buildSafeChildEnv, redactSecrets, validateExtraArgs } from './security.mjs';
 
 export const DEFAULT_CONFIG = {
   codex: {
@@ -32,11 +33,27 @@ const editableSections = ['codex', 'dsh', 'antigravity', 'concurrency'];
 const probeTtlMs = 15000;
 let probeCache;
 
+export class ConfigError extends Error {}
+
 export function resolveDataDir(argv = process.argv) {
   const flag = argv.find((arg) => arg.startsWith('--data_dir='));
   if (flag) return flag.slice('--data_dir='.length);
   if (process.env.AI_HUB_DATA_DIR) return process.env.AI_HUB_DATA_DIR;
   return path.join(os.homedir(), '.gemini', 'config', 'plugins', 'ai-hub', 'data');
+}
+
+export function readHubAuth(dataDir) {
+  try {
+    const auth = JSON.parse(fs.readFileSync(path.join(dataDir, 'hub-auth.json'), 'utf8'));
+    if (validHttpPort(auth.port) && typeof auth.token === 'string' && /^[a-f0-9]{64}$/.test(auth.token)) return auth;
+  } catch {
+    // The service may not have published its session yet.
+  }
+  return null;
+}
+
+function validHttpPort(port) {
+  return Number.isInteger(port) && port >= 1024 && port <= 65535;
 }
 
 export function getEnhancedPath() {
@@ -104,7 +121,8 @@ function withEnvironment(config) {
   const merged = mergeConfig(config, {});
   if (process.env.AI_HUB_CODEX_BIN) merged.codex.bin = process.env.AI_HUB_CODEX_BIN;
   if (process.env.AI_HUB_DSH_BIN) merged.dsh.bin = process.env.AI_HUB_DSH_BIN;
-  if (process.env.AI_HUB_HTTP_PORT) merged.httpPort = Number(process.env.AI_HUB_HTTP_PORT) || 19889;
+  const envPort = Number(process.env.AI_HUB_HTTP_PORT);
+  if (validHttpPort(envPort)) merged.httpPort = envPort;
   if (demoModeFromEnv()) merged.demoMode = true;
   return merged;
 }
@@ -112,7 +130,7 @@ function withEnvironment(config) {
 function diskConfig(dataDir) {
   const raw = readDiskConfig(dataDir);
   const base = mergeConfig(DEFAULT_CONFIG, editableConfig(raw));
-  if (Number.isInteger(raw.httpPort)) base.httpPort = raw.httpPort;
+  if (validHttpPort(raw.httpPort)) base.httpPort = raw.httpPort;
   if (typeof raw.enableHttpServer === 'boolean') base.enableHttpServer = raw.enableHttpServer;
   return base;
 }
@@ -124,10 +142,24 @@ export function loadConfig(dataDir) {
 
 export function saveConfig(dataDir, partial) {
   const patch = editableConfig(partial);
+  if (partial?.httpPort !== undefined) {
+    if (!validHttpPort(partial.httpPort)) throw new ConfigError('httpPort 必须是 1024..65535 范围内的整数');
+    patch.httpPort = partial.httpPort;
+  }
+  for (const runner of ['codex', 'dsh']) {
+    if (partial?.[runner]?.extraArgs !== undefined && !patch[runner].extraArgs) {
+      throw new ConfigError(`${runner}.extraArgs 必须是有效的字符串数组`);
+    }
+  }
   if (patch.codex.bin === process.env.AI_HUB_CODEX_BIN) delete patch.codex.bin;
   if (patch.dsh.bin === process.env.AI_HUB_DSH_BIN) delete patch.dsh.bin;
   if (patch.demoMode === true && demoModeFromEnv()) delete patch.demoMode;
   const next = mergeConfig(diskConfig(dataDir), patch);
+  try {
+    for (const runner of ['codex', 'dsh']) validateExtraArgs(runner, next[runner].extraArgs);
+  } catch (err) {
+    throw new ConfigError(err.message);
+  }
   fs.mkdirSync(dataDir, { recursive: true });
   const configPath = path.join(dataDir, 'config.json');
   const tempPath = path.join(dataDir, `.config-${randomUUID()}.tmp`);
@@ -198,9 +230,9 @@ export function probeBinary(bin) {
       timeout: 3000,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, PATH: getEnhancedPath() },
+      env: buildSafeChildEnv('probe', getEnhancedPath()),
     });
-    version = out.trim().split('\n')[0].slice(0, 80);
+    version = redactSecrets(out).trim().split('\n')[0].slice(0, 80);
   } catch {
     version = 'available';
   }

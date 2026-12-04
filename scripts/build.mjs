@@ -2,15 +2,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as esbuild from 'esbuild';
+import { APP_VERSION } from '../src/version.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT = path.resolve(__dirname, '..');
 const DIST = path.join(ROOT, 'dist');
 const STAGE_PLUGIN = path.join(ROOT, 'build-plugin');
-const SERVER_FILES = ['config.mjs', 'db.mjs', 'runners.mjs', 'dispatch.mjs', 'http-server.mjs', 'mcp-server.mjs', 'wait-run.mjs'];
+const SRC = path.join(ROOT, 'src');
+const SERVER_FILES = fs.readdirSync(SRC, { withFileTypes: true })
+  .filter((file) => file.isFile() && file.name.endsWith('.mjs'))
+  .map((file) => file.name);
 
 async function build() {
+  for (const file of ['package.json', 'plugin/plugin.json']) {
+    const { version } = JSON.parse(fs.readFileSync(path.join(ROOT, file), 'utf8'));
+    if (version !== APP_VERSION) throw new Error(`${file} version must match APP_VERSION (${APP_VERSION})`);
+  }
   fs.mkdirSync(DIST, { recursive: true });
 
   // 1. Bundle MCP App UI into single self-contained HTML
@@ -36,7 +44,7 @@ async function build() {
 
   // 2. Copy server modules into dist/
   for (const file of SERVER_FILES) {
-    fs.copyFileSync(path.join(ROOT, 'src', file), path.join(DIST, file));
+    fs.copyFileSync(path.join(SRC, file), path.join(DIST, file));
   }
   fs.chmodSync(path.join(DIST, 'mcp-server.mjs'), 0o755);
   fs.chmodSync(path.join(DIST, 'wait-run.mjs'), 0o755);

@@ -3,6 +3,78 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
+import { redactSecrets } from './security.mjs';
+
+const usageWindows = new Map([['24h', 1], ['7d', 7], ['30d', 30], ['all', null]]);
+export const USAGE_WINDOWS = [...usageWindows.keys()];
+const dayMs = 24 * 60 * 60 * 1000;
+const busyTimeoutMs = 5000;
+const sqliteBusy = 5;
+const pemBoundary = /-----(BEGIN|END) (?:[A-Z0-9]+ )*PRIVATE KEY-----/g;
+
+function enableWal(db) {
+  const deadline = performance.now() + busyTimeoutMs;
+  const retry = new Int32Array(new SharedArrayBuffer(4));
+  while (true) {
+    try {
+      db.exec('PRAGMA journal_mode = WAL');
+      return;
+    } catch (err) {
+      // Concurrent first opens can get SQLITE_BUSY before SQLite invokes its busy handler.
+      const remaining = deadline - performance.now();
+      if ((err.errcode & 0xff) !== sqliteBusy || remaining <= 0) throw err;
+      Atomics.wait(retry, 0, 0, Math.min(25, remaining));
+    }
+  }
+}
+
+function tokenCount(value) {
+  return Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function readLock(lockPath) {
+  try {
+    return JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  } catch (err) {
+    if (err.code === 'ENOENT') return undefined;
+    if (err instanceof SyntaxError) return null;
+    throw err;
+  }
+}
+
+function claimDataLock(lockPath) {
+  while (true) {
+    let fd;
+    try {
+      fd = fs.openSync(lockPath, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL, 0o600);
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+      const entry = fs.lstatSync(lockPath, { throwIfNoEntry: false });
+      if (!entry) continue;
+      if (!entry.isFile()) return false;
+      const lock = readLock(lockPath);
+      if (lock === undefined) continue;
+      if (!Number.isSafeInteger(lock?.pid) || lock.pid <= 0) return false;
+      try {
+        process.kill(lock.pid, 0);
+        return false;
+      } catch (checkError) {
+        if (checkError.code !== 'ESRCH') return false;
+      }
+      fs.unlinkSync(lockPath);
+      continue;
+    }
+    try {
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, startedAt: Date.now() }));
+      return true;
+    } catch (err) {
+      fs.unlinkSync(lockPath);
+      throw err;
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+}
 
 function agentStatusForAction(action) {
   if (action === 'dsh_inspect' || action === 'codex_review' || action === 'agy_review') return 'reviewing';
@@ -11,18 +83,59 @@ function agentStatusForAction(action) {
 }
 
 export class HubDatabase extends EventEmitter {
+  #releaseLock;
+  #openLogPems = new Map();
+
   constructor(dataDir) {
     super();
     this.dataDir = dataDir;
     fs.mkdirSync(dataDir, { recursive: true });
     this.dbPath = path.join(dataDir, 'hub.sqlite');
     this.db = new DatabaseSync(this.dbPath);
-    this.db.exec('PRAGMA journal_mode = WAL;');
-    this.db.exec('PRAGMA busy_timeout = 5000;');
-    this.initSchema();
+    try {
+      this.db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+      enableWal(this.db);
+      this.initSchema();
+    } catch (err) {
+      this.close();
+      throw err;
+    }
   }
 
   initSchema() {
+    // Serialize lock takeover and recovery across all connections to this database.
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const lockPath = path.join(this.dataDir, 'hub.lock');
+      this.isPrimaryOwner = claimDataLock(lockPath);
+      if (this.isPrimaryOwner) {
+        this.#releaseLock = () => {
+          try {
+            if (readLock(lockPath)?.pid === process.pid) fs.unlinkSync(lockPath);
+          } catch {
+            // A failed cleanup leaves a stale lock for the next owner to recover.
+          }
+        };
+        process.once('exit', this.#releaseLock);
+      }
+      this.#initSchema();
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  close() {
+    this.db.close();
+    if (this.#releaseLock) {
+      process.off('exit', this.#releaseLock);
+      this.#releaseLock();
+      this.#releaseLock = undefined;
+    }
+  }
+
+  #initSchema() {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS agents (
         id TEXT PRIMARY KEY,
@@ -95,18 +208,33 @@ export class HubDatabase extends EventEmitter {
     this.db.prepare("UPDATE agents SET name = '大肥龙 (Codex)', role = '复杂后端规划与 L2 终审' WHERE id = 'codex' AND name IN ('Codex CLI', 'GPT 龙娘 (Codex)')").run();
     this.db.prepare("UPDATE agents SET name = '大肥鱼 (DSH)', role = '高频 L1 只读审查与侦察' WHERE id = 'dsh' AND name = 'DSH CLI'").run();
 
-    // Safe migration for existing v1.0 databases
-    const cols = this.db.prepare('PRAGMA table_info(runs)').all();
-    if (!cols.some((c) => c.name === 'thread_id')) {
-      this.db.exec("ALTER TABLE runs ADD COLUMN thread_id TEXT DEFAULT ''");
+    if (this.db.prepare('PRAGMA user_version').get().user_version === 0) {
+      const columns = new Set(this.db.prepare('PRAGMA table_info(runs)').all().map(({ name }) => name));
+      const newColumns = {
+        thread_id: "TEXT DEFAULT ''",
+        execution_kind: "TEXT NOT NULL DEFAULT 'cli'",
+        usage_state: "TEXT NOT NULL DEFAULT 'unknown'",
+        source: "TEXT NOT NULL DEFAULT 'mcp'",
+      };
+      for (const [name, definition] of Object.entries(newColumns)) {
+        if (!columns.has(name)) this.db.exec(`ALTER TABLE runs ADD COLUMN ${name} ${definition}`);
+      }
+      this.db.exec(`
+        UPDATE runs
+        SET execution_kind = CASE WHEN agent_id = 'antigravity' THEN 'host' ELSE 'legacy_unknown' END,
+            usage_state = CASE WHEN tokens_in > 0 OR tokens_out > 0 THEN 'reported' ELSE 'unknown' END;
+        PRAGMA user_version = 1;
+      `);
     }
 
+    if (!this.isPrimaryOwner) return;
     // Recover any stale running tasks from a previous crash
     this.db.prepare(`
       UPDATE runs
-      SET status = 'failed', finished_at = ?, error_text = '服务重启，前次未完成任务已中止'
+      SET status = 'failed', finished_at = ?, duration_ms = max(0, ? - started_at),
+          error_text = '服务重启，前次未完成任务已中止'
       WHERE status = 'running'
-    `).run(now);
+    `).run(now, now);
     this.db.prepare(`
       UPDATE agents
       SET status = 'idle', current_run_id = NULL, updated_at = ?
@@ -142,13 +270,13 @@ export class HubDatabase extends EventEmitter {
     return updated;
   }
 
-  createRun({ agentId, action, title, prompt, workdir = '' }) {
+  createRun({ agentId, action, title, prompt, workdir = '', executionKind = 'cli', source = 'mcp' }) {
     const id = `run_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
     const now = Date.now();
     this.db.prepare(`
-      INSERT INTO runs (id, agent_id, action, title, prompt, workdir, status, started_at)
-      VALUES (?, ?, ?, ?, ?, ?, 'running', ?)
-    `).run(id, agentId, action, title, prompt, workdir, now);
+      INSERT INTO runs (id, agent_id, action, title, prompt, workdir, status, started_at, execution_kind, source)
+      VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)
+    `).run(id, agentId, action, title, prompt, workdir, now, executionKind, source);
 
     this.updateAgentStatus(agentId, {
       status: agentStatusForAction(action),
@@ -211,6 +339,8 @@ export class HubDatabase extends EventEmitter {
         title: taskTitle,
         prompt: trimmedNotes || taskTitle,
         workdir: String(workdir || ''),
+        executionKind: 'host',
+        source: 'host',
       });
       const agent = this.updateAgentStatus('antigravity', {
         status,
@@ -262,7 +392,20 @@ export class HubDatabase extends EventEmitter {
 
   appendLog(runId, stream, line) {
     const now = Date.now();
-    const safeLine = String(line ?? '').slice(0, 4000);
+    let text = String(line ?? '');
+    const openStreams = this.#openLogPems.get(runId) ?? new Set();
+    const boundaries = [...text.matchAll(pemBoundary)];
+    if (openStreams.has(stream)) {
+      const end = boundaries.find((boundary) => boundary[1] === 'END');
+      if (!end) return;
+      text = text.slice(end.index + end[0].length);
+    }
+    if (boundaries.at(-1)?.[1] === 'BEGIN') openStreams.add(stream);
+    else openStreams.delete(stream);
+    if (openStreams.size) this.#openLogPems.set(runId, openStreams);
+    else this.#openLogPems.delete(runId);
+    const safeLine = redactSecrets(text).slice(0, 4000);
+    if (!safeLine) return;
     this.db.prepare(`
       INSERT INTO run_logs (run_id, ts, stream, line) VALUES (?, ?, ?, ?)
     `).run(runId, now, stream, safeLine);
@@ -270,9 +413,14 @@ export class HubDatabase extends EventEmitter {
   }
 
   updateRunTokens(runId, tokensIn, tokensOut) {
+    const input = tokenCount(tokensIn);
+    const output = tokenCount(tokensOut);
+    if (input === null && output === null) return;
     const result = this.db.prepare(`
-      UPDATE runs SET tokens_in = ?, tokens_out = ? WHERE id = ? AND status = 'running'
-    `).run(Number(tokensIn) || 0, Number(tokensOut) || 0, runId);
+      UPDATE runs SET tokens_in = coalesce(?, tokens_in), tokens_out = coalesce(?, tokens_out),
+          usage_state = 'reported'
+      WHERE id = ? AND status = 'running'
+    `).run(input, output, runId);
     if (result.changes === 1) this.emit('state_changed', { reason: 'tokens_updated', runId });
   }
 
@@ -302,13 +450,17 @@ export class HubDatabase extends EventEmitter {
     const existing = this.db.prepare('SELECT * FROM runs WHERE id = ?').get(runId);
     if (!existing) return null;
     const durationMs = Math.max(0, now - existing.started_at);
-    const finalIn = tokensIn !== undefined ? tokensIn : existing.tokens_in;
-    const finalOut = tokensOut !== undefined ? tokensOut : existing.tokens_out;
+    const finalIn = tokenCount(tokensIn);
+    const finalOut = tokenCount(tokensOut);
+    const safeSummary = redactSecrets(summary);
+    const safeError = redactSecrets(errorText);
 
     const result = this.db.prepare(`
       UPDATE runs
       SET status = ?, finished_at = ?, duration_ms = ?, exit_code = ?,
-          tokens_in = ?, tokens_out = ?, findings_count = ?, readonly_ok = ?,
+          tokens_in = coalesce(?, tokens_in), tokens_out = coalesce(?, tokens_out),
+          usage_state = CASE WHEN ? THEN 'reported' ELSE usage_state END,
+          findings_count = ?, readonly_ok = ?,
           diff_stat = ?, summary = ?, output_text = ?, error_text = ?
       WHERE id = ? AND status = 'running'
     `).run(
@@ -318,15 +470,17 @@ export class HubDatabase extends EventEmitter {
       exitCode,
       finalIn,
       finalOut,
+      Number(finalIn !== null || finalOut !== null),
       findingsCount,
-      readonlyOk ? 1 : 0,
+      readonlyOk === null ? null : Number(Boolean(readonlyOk)),
       diffStat,
-      summary,
-      outputText,
-      errorText,
+      safeSummary,
+      redactSecrets(outputText),
+      safeError,
       runId
     );
     if (result.changes !== 1) return this.db.prepare('SELECT * FROM runs WHERE id = ?').get(runId) ?? null;
+    this.#openLogPems.delete(runId);
 
     const agent = this.db.prepare('SELECT * FROM agents WHERE id = ?').get(existing.agent_id);
     if (agent && agent.current_run_id === runId) {
@@ -342,9 +496,7 @@ export class HubDatabase extends EventEmitter {
         notes:
           status === 'cancelled'
             ? `已手动终止: ${existing.title}`
-            : summary
-              ? summary.slice(0, 140)
-              : errorText.slice(0, 140),
+            : (safeSummary || safeError).slice(0, 140),
       });
     }
 
@@ -383,13 +535,58 @@ export class HubDatabase extends EventEmitter {
     return { run, logs };
   }
 
+  getContract(id) {
+    return this.db.prepare('SELECT * FROM contracts WHERE id = ?').get(id) ?? null;
+  }
+
+  getUsageReport({ window = '7d' } = {}) {
+    if (!usageWindows.has(window)) throw new RangeError(`Invalid usage window: ${USAGE_WINDOWS.join(', ')}`);
+    const days = usageWindows.get(window);
+    const params = days === null ? [] : [Date.now() - days * dayMs];
+    const rows = this.db.prepare(`
+      SELECT agent_id, execution_kind = 'demo' AS demo, count(*) AS runs,
+             count(*) FILTER (WHERE status = 'succeeded') AS succeeded,
+             count(*) FILTER (WHERE status = 'failed') AS failed,
+             count(*) FILTER (WHERE status = 'timeout') AS timeout,
+             count(*) FILTER (WHERE status = 'cancelled') AS cancelled,
+             round(avg(duration_ms) FILTER (WHERE finished_at IS NOT NULL)) AS avg_duration_ms,
+             sum(tokens_in) FILTER (WHERE usage_state = 'reported') AS tokens_in,
+             sum(tokens_out) FILTER (WHERE usage_state = 'reported') AS tokens_out,
+             count(*) FILTER (WHERE usage_state = 'reported') AS usage_reported,
+             count(*) FILTER (WHERE usage_state != 'reported') AS usage_unknown
+      FROM runs
+      ${days === null ? '' : 'WHERE started_at >= ?'}
+      GROUP BY demo, agent_id
+      ORDER BY agent_id
+    `).all(...params);
+    const totals = {
+      total_runs: 0, delegated_runs: 0, delegation_ratio: 0, succeeded: 0, failed: 0, timeout: 0,
+      cancelled: 0, tokens_in: 0, tokens_out: 0, usage_reported: 0, usage_unknown: 0, demo_runs: 0,
+    };
+    const by_agent = [];
+    const totalsFromGroups = ['succeeded', 'failed', 'timeout', 'cancelled', 'tokens_in', 'tokens_out',
+      'usage_reported', 'usage_unknown'];
+    for (const { demo, ...row } of rows) {
+      if (demo) {
+        totals.demo_runs += row.runs;
+        continue;
+      }
+      by_agent.push(row);
+      totals.total_runs += row.runs;
+      if (row.agent_id === 'codex' || row.agent_id === 'dsh') totals.delegated_runs += row.runs;
+      for (const key of totalsFromGroups) totals[key] += row[key] ?? 0;
+    }
+    if (totals.total_runs) totals.delegation_ratio = totals.delegated_runs / totals.total_runs;
+    return { window, totals, by_agent };
+  }
+
   getDashboardState() {
     const agents = this.db.prepare('SELECT * FROM agents ORDER BY CASE id WHEN \'antigravity\' THEN 1 WHEN \'codex\' THEN 2 ELSE 3 END').all();
     const recentRuns = this.db
       .prepare(`
         SELECT id, agent_id, action, title, workdir, status, started_at, finished_at,
                duration_ms, exit_code, tokens_in, tokens_out, findings_count,
-               readonly_ok, diff_stat, summary, error_text, thread_id
+               readonly_ok, diff_stat, summary, error_text, thread_id, execution_kind, usage_state, source
         FROM runs
         ORDER BY started_at DESC
         LIMIT 30
@@ -397,7 +594,11 @@ export class HubDatabase extends EventEmitter {
       .all();
     const activeRuns = recentRuns.filter((r) => r.status === 'running');
     const contracts = this.db
-      .prepare('SELECT id, title, status, file_path, substr(content, 1, 240) AS preview, content, created_at, updated_at FROM contracts ORDER BY updated_at DESC LIMIT 15')
+      .prepare(`
+        SELECT id, title, status, file_path, substr(content, 1, 240) AS preview,
+               length(content) AS content_length, created_at, updated_at
+        FROM contracts ORDER BY updated_at DESC LIMIT 15
+      `)
       .all();
 
     const perAgentRows = this.db
@@ -459,6 +660,7 @@ export class HubDatabase extends EventEmitter {
       recentRuns,
       contracts,
       latestLogs,
+      usage7d: this.getUsageReport({ window: '7d' }),
       metrics: {
         totalRuns: Number(totals?.total_runs) || 0,
         succeeded: Number(totals?.succeeded) || 0,

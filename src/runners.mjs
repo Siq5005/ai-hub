@@ -3,14 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { getEnhancedPath, probeBinary } from './config.mjs';
+import { buildSafeChildEnv, redactSecrets, validateExtraArgs } from './security.mjs';
 
-const protectedFlags = new Set([
-  '--', '--sandbox', '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust',
-  '--dangerously-skip-permissions', '--permission-mode', '--ask-for-approval', '--approve-for-me',
-  '--full-auto', '--yolo', '--add-dir', '--cd', '--worktree', '--output-last-message', '--ignore-rules',
-  '--ignore-user-config', '--profile', '--enable', '--disable',
-]);
-const safeConfigKeys = new Set(['model', 'model_reasoning_effort', 'model_reasoning_summary', 'model_verbosity']);
+export { validateExtraArgs } from './security.mjs';
 
 export function resolveWorkdir(workdir = process.cwd()) {
   try {
@@ -23,27 +18,6 @@ export function resolveWorkdir(workdir = process.cwd()) {
   throw new Error(`工作目录不存在或不是目录：${typeof workdir === 'string' ? workdir : '(非字符串)'}`);
 }
 
-export function validateExtraArgs(cli, extraArgs = []) {
-  if (!Array.isArray(extraArgs) || extraArgs.some((arg) => typeof arg !== 'string' || arg.includes('\0'))) {
-    throw new Error(`${cli}.extraArgs 必须是有效的字符串数组`);
-  }
-  for (const [index, arg] of extraArgs.entries()) {
-    const flag = arg.split('=', 1)[0];
-    if (protectedFlags.has(flag) || /^-[saCop]/.test(arg)) {
-      throw new Error(`${cli}.extraArgs 禁止使用越权参数 ${flag}`);
-    }
-    if (flag === '--config' || arg.startsWith('-c')) {
-      const value = arg === flag && (flag === '--config' || flag === '-c')
-        ? extraArgs[index + 1]
-        : arg.slice(flag === '--config' ? '--config='.length : arg.startsWith('-c=') ? 3 : 2);
-      if (!value?.includes('=') || !safeConfigKeys.has(value.split('=', 1)[0].trim())) {
-        throw new Error(`${cli}.extraArgs 禁止通过 ${flag === '--config' ? flag : '-c'} 覆盖执行权限配置`);
-      }
-    }
-  }
-  return extraArgs;
-}
-
 function getGitStatus(workdir) {
   if (!workdir || !fs.existsSync(workdir)) return null;
   try {
@@ -52,6 +26,7 @@ function getGitStatus(workdir) {
       encoding: 'utf8',
       timeout: 3000,
       stdio: ['ignore', 'pipe', 'ignore'],
+      env: buildSafeChildEnv('probe', getEnhancedPath()),
     }).trim();
   } catch {
     return null;
@@ -66,6 +41,7 @@ function getGitDiffStat(workdir) {
       encoding: 'utf8',
       timeout: 3000,
       stdio: ['ignore', 'pipe', 'ignore'],
+      env: buildSafeChildEnv('probe', getEnhancedPath()),
     }).trim();
   } catch {
     return '';
@@ -86,8 +62,18 @@ function countBlockingFindings(text) {
   return matches ? matches.length : 0;
 }
 
+function recordCodexUsage(db, runId, totals, usage) {
+  const { input_tokens: input, output_tokens: output } = usage ?? {};
+  const hasInput = Number.isSafeInteger(input) && input >= 0;
+  const hasOutput = Number.isSafeInteger(output) && output >= 0;
+  if (!hasInput && !hasOutput) return;
+  if (hasInput) totals.input = (totals.input ?? 0) + input;
+  if (hasOutput) totals.output = (totals.output ?? 0) + output;
+  db.updateRunTokens(runId, totals.input, totals.output);
+}
+
 function makeSummary(text, fallback = '') {
-  const clean = String(text || '').trim();
+  const clean = redactSecrets(text).trim();
   if (!clean) return fallback;
   const firstLines = clean
     .split('\n')
@@ -147,34 +133,37 @@ export async function runDshInspect({
   timeoutSec,
   title,
   onRunCreated,
+  source,
 }) {
   workdir = resolveWorkdir(workdir);
   const extraArgs = validateExtraArgs('dsh', config.dsh.extraArgs);
   const effectiveTimeout = Number(timeoutSec) || config.dsh.timeoutSec || 600;
   const runTitle = title || `DSH 只读审查 (${checkType})`;
+  const probe = probeBinary(config.dsh.bin);
+  const isDemo = config.demoMode && !probe.found;
   const run = db.createRun({
     agentId: 'dsh',
     action: 'dsh_inspect',
     title: runTitle,
     prompt,
     workdir,
+    executionKind: isDemo ? 'demo' : 'cli',
+    source,
   });
   onRunCreated?.(run);
-
-  const probe = probeBinary(config.dsh.bin);
   if (!probe.found && !config.demoMode) {
     const errMsg = `未找到 dsh 可执行文件 ("${config.dsh.bin}")。请在 AI 中台「设置」页配置正确的 dsh 路径，或开启演示模式体验流程。`;
     db.appendLog(run.id, 'system', errMsg);
     return db.finishRun(run.id, {
       status: 'failed',
       exitCode: 127,
-      readonlyOk: 1,
+      readonlyOk: null,
       errorText: errMsg,
       summary: errMsg,
     });
   }
 
-  if (config.demoMode && !probe.found) {
+  if (isDemo) {
     db.appendLog(run.id, 'system', `[演示模式] 启动 DeepSeek v4.1 Flash 只读审查 (${checkType})...`);
     await sleep(450);
     db.appendLog(run.id, 'stderr', 'Scanning target files in read-only mode...');
@@ -234,7 +223,7 @@ export async function runDshInspect({
   return new Promise((resolve) => {
     const child = spawn(probe.resolvedPath, args, {
       cwd: workdir,
-      env: { ...process.env, PATH: getEnhancedPath(), AI_HUB_READONLY: '1' },
+      env: buildSafeChildEnv('dsh', getEnhancedPath()),
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: true,
     });
@@ -293,7 +282,7 @@ export async function runDshInspect({
         db.finishRun(run.id, {
           status: 'failed',
           exitCode: 1,
-          readonlyOk: 1,
+          readonlyOk: null,
           errorText: err.message,
           summary: `启动 dsh 失败: ${err.message}`,
         })
@@ -307,12 +296,15 @@ export async function runDshInspect({
       if (errPartial.trim()) db.appendLog(run.id, 'stderr', errPartial);
 
       const afterGit = getGitStatus(workdir);
-      const readonlyOk = beforeGit === null || beforeGit === afterGit;
-      if (!readonlyOk) {
+      const readonlyOk = beforeGit === null || afterGit === null ? null : beforeGit === afterGit;
+      const readonlyNote = beforeGit === null ? '未校验（非 Git 目录）' : '未校验（无法读取 Git 状态）';
+      if (readonlyOk === null) db.appendLog(run.id, 'system', readonlyNote);
+      if (readonlyOk === false) {
         db.appendLog(run.id, 'system', '⚠️ 警告：检测到工作区文件状态在只读审查期间发生变化！');
       }
 
-      const finalOutput = stdoutBuf.trim() || stderrBuf.trim();
+      const output = stdoutBuf.trim() || stderrBuf.trim();
+      const finalOutput = readonlyOk === null ? [output, readonlyNote].filter(Boolean).join('\n\n') : output;
       const findings = countFindings(finalOutput);
       const status = cancelled ? 'cancelled' : timedOut ? 'timeout' : code === 0 ? 'succeeded' : 'failed';
       const summary = cancelled
@@ -320,7 +312,7 @@ export async function runDshInspect({
         : timedOut
           ? `DSH 审查超时 (${effectiveTimeout}s)`
           : code === 0
-            ? `${readonlyOk ? '' : '[⚠️只读越界] '}检出 ${findings} 条 · ${makeSummary(finalOutput, '完成')}`
+            ? `${readonlyOk === false ? '[⚠️只读越界] ' : ''}检出 ${findings} 条 · ${makeSummary(finalOutput, '完成')}`
             : `DSH 退出码 ${code}: ${makeSummary(stderrBuf || stdoutBuf, '执行失败')}`;
 
       resolve(
@@ -328,10 +320,10 @@ export async function runDshInspect({
           status,
           exitCode: code ?? (cancelled ? -15 : 1),
           findingsCount: findings,
-          readonlyOk: readonlyOk ? 1 : 0,
+          readonlyOk,
           summary,
           outputText: finalOutput,
-          errorText: status === 'succeeded' || status === 'cancelled' ? '' : stderrBuf.trim().slice(0, 2000),
+          errorText: status === 'succeeded' || status === 'cancelled' ? '' : redactSecrets(stderrBuf).trim().slice(0, 2000),
         })
       );
     });
@@ -352,6 +344,7 @@ export async function runCodex({
   timeoutSec,
   title,
   onRunCreated,
+  source,
 }) {
   workdir = resolveWorkdir(workdir);
   const extraArgs = validateExtraArgs('codex', config.codex.extraArgs);
@@ -368,16 +361,18 @@ export async function runCodex({
           ? 'Codex 独立双盲方案'
           : 'Codex 后端规划'
         : 'Codex 后端执行');
+  const probe = probeBinary(config.codex.bin);
+  const isDemo = config.demoMode && !probe.found;
   const run = db.createRun({
     agentId: 'codex',
     action: isPlan ? 'codex_plan' : 'codex_exec',
     title: runTitle,
     prompt,
     workdir,
+    executionKind: isDemo ? 'demo' : 'cli',
+    source,
   });
   onRunCreated?.(run);
-
-  const probe = probeBinary(config.codex.bin);
   if (!probe.found && !config.demoMode) {
     const errMsg = `未找到 codex 可执行文件 ("${config.codex.bin}")。请在 AI 中台「设置」页配置正确的 codex 路径，或开启演示模式体验流程。`;
     db.appendLog(run.id, 'system', errMsg);
@@ -390,7 +385,7 @@ export async function runCodex({
     });
   }
 
-  if (config.demoMode && !probe.found) {
+  if (isDemo) {
     const demoThreadId = isResume ? resumeSessionId : `demo_thr_${run.id.slice(-6)}`;
     db.updateRunThreadId(run.id, demoThreadId);
     db.appendLog(run.id, 'system', `[演示模式] 启动 GPT 6.2-sol (${isPlan ? 'read-only 规划' : 'workspace-write 执行'})...`);
@@ -462,7 +457,7 @@ export async function runCodex({
   return new Promise((resolve) => {
     const child = spawn(probe.resolvedPath, args, {
       cwd: workdir,
-      env: { ...process.env, PATH: getEnhancedPath() },
+      env: buildSafeChildEnv('codex', getEnhancedPath()),
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: true,
     });
@@ -471,8 +466,7 @@ export async function runCodex({
     let stderrRaw = '';
     let outPartial = '';
     let errPartial = '';
-    let tokensIn = 0;
-    let tokensOut = 0;
+    const usageTotals = {};
     let lastAgentMsg = '';
     let threadId = isResume ? String(resumeSessionId).trim() : '';
     let timedOut = false;
@@ -507,17 +501,13 @@ export async function runCodex({
           threadId = String(foundTid);
           db.updateRunThreadId(run.id, threadId);
         }
-        if (evt.usage) {
-          tokensIn += Number(evt.usage.input_tokens || 0);
-          tokensOut += Number(evt.usage.output_tokens || 0);
-          db.updateRunTokens(run.id, tokensIn, tokensOut);
-        }
+        recordCodexUsage(db, run.id, usageTotals, evt.usage);
         const type = evt.type || 'event';
         if (evt.item?.text) {
           lastAgentMsg = evt.item.text;
-          db.appendLog(run.id, 'event', `[${type}] ${String(evt.item.text).slice(0, 300)}`);
+          db.appendLog(run.id, 'event', `[${type}] ${evt.item.text}`);
         } else if (evt.message) {
-          db.appendLog(run.id, 'event', `[${type}] ${String(evt.message).slice(0, 300)}`);
+          db.appendLog(run.id, 'event', `[${type}] ${evt.message}`);
         } else {
           db.appendLog(run.id, 'event', `[${type}]${foundTid ? ` (${foundTid})` : ''}`);
         }
@@ -592,13 +582,11 @@ export async function runCodex({
         db.finishRun(run.id, {
           status,
           exitCode: code ?? (cancelled ? -15 : 1),
-          tokensIn,
-          tokensOut,
           readonlyOk: isPlan ? 1 : 0,
           diffStat,
           summary,
           outputText: finalMessage,
-          errorText: status === 'succeeded' || status === 'cancelled' ? '' : stderrRaw.trim().slice(0, 2000),
+          errorText: status === 'succeeded' || status === 'cancelled' ? '' : redactSecrets(stderrRaw).trim().slice(0, 2000),
         })
       );
     });
@@ -619,6 +607,7 @@ export async function runCodexReview({
   timeoutSec,
   title,
   onRunCreated,
+  source,
 }) {
   workdir = resolveWorkdir(workdir);
   const extraArgs = validateExtraArgs('codex', config.codex.extraArgs);
@@ -627,16 +616,18 @@ export async function runCodexReview({
   const runTitle =
     title ||
     `${blindMode ? 'Codex 双盲独立评审' : 'Codex L2 红线终审'}${highRisk ? ' (高危深度)' : ''}`;
+  const probe = probeBinary(config.codex.bin);
+  const isDemo = config.demoMode && !probe.found;
   const run = db.createRun({
     agentId: 'codex',
     action: 'codex_review',
     title: runTitle,
     prompt: prompt || `${blindMode ? 'Double-blind' : 'L2'} review (${isFileReview ? 'files' : scope})`,
     workdir,
+    executionKind: isDemo ? 'demo' : 'cli',
+    source,
   });
   onRunCreated?.(run);
-
-  const probe = probeBinary(config.codex.bin);
   if (!probe.found && !config.demoMode) {
     const errMsg = `未找到 codex 可执行文件 ("${config.codex.bin}")。请在 AI 中台「配置」页设置正确的 codex 路径。`;
     db.appendLog(run.id, 'system', errMsg);
@@ -649,7 +640,7 @@ export async function runCodexReview({
     });
   }
 
-  if (config.demoMode && !probe.found) {
+  if (isDemo) {
     db.appendLog(run.id, 'system', `[演示模式] 启动 GPT 6.2-sol L2 红线终审 (highRisk=${highRisk})...`);
     await sleep(500);
     db.appendLog(run.id, 'event', 'thread.started -> 核查 5 类阻断红线（资金/数据/权限/外发/发布）');
@@ -737,7 +728,7 @@ export async function runCodexReview({
   return new Promise((resolve) => {
     const child = spawn(probe.resolvedPath, args, {
       cwd: workdir,
-      env: { ...process.env, PATH: getEnhancedPath() },
+      env: buildSafeChildEnv('codex', getEnhancedPath()),
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: true,
     });
@@ -746,8 +737,7 @@ export async function runCodexReview({
     let stderrRaw = '';
     let outPartial = '';
     let errPartial = '';
-    let tokensIn = 0;
-    let tokensOut = 0;
+    const usageTotals = {};
     let lastAgentMsg = '';
     let threadId = '';
     let timedOut = false;
@@ -780,17 +770,13 @@ export async function runCodexReview({
           threadId = String(foundTid);
           db.updateRunThreadId(run.id, threadId);
         }
-        if (evt.usage) {
-          tokensIn += Number(evt.usage.input_tokens || 0);
-          tokensOut += Number(evt.usage.output_tokens || 0);
-          db.updateRunTokens(run.id, tokensIn, tokensOut);
-        }
+        recordCodexUsage(db, run.id, usageTotals, evt.usage);
         const type = evt.type || 'event';
         if (evt.item?.text) {
           lastAgentMsg = evt.item.text;
-          db.appendLog(run.id, 'event', `[${type}] ${String(evt.item.text).slice(0, 300)}`);
+          db.appendLog(run.id, 'event', `[${type}] ${evt.item.text}`);
         } else if (evt.message) {
-          db.appendLog(run.id, 'event', `[${type}] ${String(evt.message).slice(0, 300)}`);
+          db.appendLog(run.id, 'event', `[${type}] ${evt.message}`);
         } else {
           db.appendLog(run.id, 'event', `[${type}]`);
         }
@@ -866,13 +852,11 @@ export async function runCodexReview({
         db.finishRun(run.id, {
           status,
           exitCode: code ?? (cancelled ? -15 : 1),
-          tokensIn,
-          tokensOut,
           findingsCount: blockingCount,
           readonlyOk: 1,
           summary,
           outputText: finalMessage,
-          errorText: status === 'succeeded' || status === 'cancelled' ? '' : stderrRaw.trim().slice(0, 2000),
+          errorText: status === 'succeeded' || status === 'cancelled' ? '' : redactSecrets(stderrRaw).trim().slice(0, 2000),
         })
       );
     });

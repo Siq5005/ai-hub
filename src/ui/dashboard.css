@@ -502,3 +502,84 @@ html, body {
   color: var(--text-3);
   font-size: 12px;
 }
+
+.version-tag {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--bg-3);
+  color: var(--text-2);
+  vertical-align: middle;
+  margin-left: 4px;
+}
+
+.window-pills {
+  display: inline-flex;
+  gap: 4px;
+  font-weight: 400;
+  text-transform: none;
+}
+
+.delegation-bar-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.delegation-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.progress-track {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--bg-3);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #38bdf8, #818cf8);
+  transition: width 0.25s ease;
+}
+
+.usage-table-wrap {
+  overflow-x: auto;
+}
+
+.usage-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.usage-table th,
+.usage-table td {
+  text-align: left;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border-1);
+  white-space: nowrap;
+}
+
+.usage-table th {
+  font-size: 11px;
+  color: var(--text-3);
+  font-weight: 600;
+}
+
+.usage-footnote {
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.muted {
+  color: var(--text-3);
+}

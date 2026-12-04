@@ -3,16 +3,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { loadConfig, probeAllClis, resolveDataDir, saveConfig } from './config.mjs';
-import { HubDatabase } from './db.mjs';
+import { ConfigError, loadConfig, probeAllClis, readHubAuth, resolveDataDir, saveConfig } from './config.mjs';
+import { HubDatabase, USAGE_WINDOWS } from './db.mjs';
 import { createDispatcher, DISPATCH_KINDS, DispatchError } from './dispatch.mjs';
 import { killRun } from './runners.mjs';
 import { startHttpServer } from './http-server.mjs';
+import { APP_VERSION } from './version.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const APP_URI = 'ui://ai-hub/dashboard.html';
+const PROTOCOL_VERSIONS = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
 const QUICK_TITLES = {
   dsh_inspect: '面板快捷审查',
   codex_plan: '面板快捷规划',
@@ -22,6 +24,8 @@ const QUICK_TITLES = {
 const DATA_DIR = resolveDataDir(process.argv);
 let currentConfig = loadConfig(DATA_DIR);
 const db = new HubDatabase(DATA_DIR);
+process.once('SIGINT', () => process.exit(130));
+process.once('SIGTERM', () => process.exit(143));
 db.syncModelLabels(currentConfig);
 
 function getDashboardHtmlPath() {
@@ -36,7 +40,7 @@ function getDashboardHtmlPath() {
 }
 
 const dispatch = createDispatcher({ db, getConfig: () => currentConfig });
-const activeHttpPort = currentConfig.enableHttpServer
+const activeHttpPort = currentConfig.enableHttpServer && db.isPrimaryOwner
   ? (await startHttpServer({
     db,
     dataDir: DATA_DIR,
@@ -49,12 +53,18 @@ const activeHttpPort = currentConfig.enableHttpServer
   })).port
   : null;
 
+function httpPort() {
+  if (activeHttpPort) return activeHttpPort;
+  const primaryAuth = db.isPrimaryOwner ? null : readHubAuth(DATA_DIR);
+  return primaryAuth?.port ?? currentConfig.httpPort;
+}
+
 function buildFullSnapshot() {
   return {
     ...db.getDashboardState(),
     config: currentConfig,
     clis: probeAllClis(currentConfig),
-    httpUrl: activeHttpPort ? `http://127.0.0.1:${activeHttpPort}` : `http://127.0.0.1:${currentConfig.httpPort}`,
+    httpUrl: `http://127.0.0.1:${httpPort()}`,
     dataDir: DATA_DIR,
   };
 }
@@ -64,7 +74,7 @@ const TOOLS = [
     name: 'open_ai_hub',
     title: 'AI 中台',
     description:
-      'Open the live AI Data Hub dashboard displaying real-time status, streaming logs, contracts, and metrics for Antigravity (Neon/Carbon/Hydrogen), Codex (GPT 6.2-sol), and DSH (DeepSeek v4.1 Flash).',
+      'Open the live AI Data Hub dashboard displaying status, streaming logs, contracts, and metrics for 氖基米 (Antigravity), 大肥龙 (Codex), and 大肥鱼 (DSH).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -229,6 +239,15 @@ const TOOLS = [
       properties: {},
     },
   },
+  {
+    name: 'hub_get_usage',
+    title: 'Get AI Hub Usage',
+    description: 'Return real run and token usage, with a separate demo run count.',
+    inputSchema: {
+      type: 'object',
+      properties: { window: { type: 'string', enum: USAGE_WINDOWS, default: '7d' } },
+    },
+  },
   // --- App-only tools (hidden from model, called by MCP App UI) ---
   {
     name: 'app_get_dashboard_state',
@@ -249,6 +268,17 @@ const TOOLS = [
     _meta: { ui: { visibility: ['app'] } },
   },
   {
+    name: 'app_get_contract',
+    title: 'App: Fetch Full Contract Detail',
+    description: 'App-only tool returning full contract content by ID.',
+    inputSchema: {
+      type: 'object',
+      properties: { id: { type: 'string' } },
+      required: ['id'],
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
     name: 'app_update_config',
     title: 'App: Save CLI & Hub Configuration',
     description: 'App-only tool updating codex/dsh binary paths, args, timeouts, or demo mode.',
@@ -260,6 +290,7 @@ const TOOLS = [
         antigravity: { type: 'object' },
         concurrency: { type: 'object' },
         demoMode: { type: 'boolean' },
+        httpPort: { type: 'integer', minimum: 1024, maximum: 65535 },
       },
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -305,8 +336,9 @@ const TOOLS = [
 
 function buildWaitCommand(runId) {
   const waitScript = path.join(__dirname, 'wait-run.mjs');
-  const port = activeHttpPort || currentConfig.httpPort || 19889;
-  return `node ${waitScript} --port ${port} ${runId}`;
+  const quote = (value) => `"${value.replace(/["\\$`]/g, '\\$&')}"`;
+  const dataDirArg = DATA_DIR === resolveDataDir([]) ? '' : ` ${quote(`--data_dir=${path.resolve(DATA_DIR)}`)}`;
+  return `node ${quote(waitScript)} --port ${httpPort()} ${runId}${dataDirArg}`;
 }
 
 async function runWithSoftWait({ label, args, kind, allowEmptyPrompt, formatResult }) {
@@ -433,7 +465,7 @@ async function handleToolCall(name, args = {}) {
         kind: 'dsh_inspect',
         formatResult: (result) => {
           const text = [
-            `[DSH 审查 ${result.status.toUpperCase()}] run_id=${result.id} | 耗时 ${(result.duration_ms / 1000).toFixed(1)}s | 检出 ${result.findings_count} 条 | 只读校验=${result.readonly_ok ? '通过' : '⚠️异常'}`,
+            `[DSH 审查 ${result.status.toUpperCase()}] run_id=${result.id} | 耗时 ${(result.duration_ms / 1000).toFixed(1)}s | 检出 ${result.findings_count} 条 | 只读校验=${result.readonly_ok === null ? '未校验' : result.readonly_ok ? '通过' : '⚠️异常'}`,
             '',
             result.output_text || result.error_text || result.summary,
           ].join('\n');
@@ -511,6 +543,17 @@ async function handleToolCall(name, args = {}) {
       };
     }
 
+    case 'hub_get_usage': {
+      if (args.window !== undefined && !USAGE_WINDOWS.includes(args.window)) {
+        throw new DispatchError('Invalid usage window');
+      }
+      const report = db.getUsageReport({ window: args.window });
+      return {
+        content: [{ type: 'text', text: JSON.stringify(report) }],
+        structuredContent: report,
+      };
+    }
+
     case 'app_get_dashboard_state': {
       const snap = buildFullSnapshot();
       return {
@@ -534,6 +577,21 @@ async function handleToolCall(name, args = {}) {
       };
     }
 
+    case 'app_get_contract': {
+      const contract = db.getContract(args.id);
+      if (!contract) {
+        return {
+          content: [{ type: 'text', text: `Contract not found: ${args.id}` }],
+          structuredContent: { error: `Contract not found: ${args.id}` },
+          isError: true,
+        };
+      }
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: contract,
+      };
+    }
+
     case 'app_update_config': {
       currentConfig = saveConfig(DATA_DIR, args);
       db.syncModelLabels(currentConfig);
@@ -546,7 +604,7 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'app_quick_dispatch': {
-      dispatch(args.kind, { ...args, title: args.title || QUICK_TITLES[args.kind] }).promise.catch(() => {});
+      dispatch(args.kind, { ...args, title: args.title || QUICK_TITLES[args.kind] }, { source: 'app' }).promise.catch(() => {});
       return {
         content: [{ type: 'text', text: 'dispatched' }],
         structuredContent: { accepted: true, ...buildFullSnapshot() },
@@ -582,17 +640,17 @@ async function handleRequest(req) {
   const { id, method, params } = req;
   try {
     if (method === 'initialize') {
-      const clientVersion = params?.protocolVersion || '2025-03-26';
+      const clientVersion = params?.protocolVersion;
       return writeMessage({
         jsonrpc: '2.0',
         id,
         result: {
-          protocolVersion: clientVersion,
+          protocolVersion: PROTOCOL_VERSIONS.includes(clientVersion) ? clientVersion : PROTOCOL_VERSIONS.at(-1),
           capabilities: {
             tools: { listChanged: false },
             resources: { subscribe: false, listChanged: false },
           },
-          serverInfo: { name: 'ai-hub', version: '1.6.0' },
+          serverInfo: { name: 'ai-hub', version: APP_VERSION },
         },
       });
     }
@@ -614,7 +672,7 @@ async function handleRequest(req) {
         const result = await handleToolCall(params?.name, params?.arguments || {});
         return writeMessage({ jsonrpc: '2.0', id, result });
       } catch (err) {
-        if (!(err instanceof DispatchError)) throw err;
+        if (!(err instanceof DispatchError || err instanceof ConfigError)) throw err;
         return writeMessage({
           jsonrpc: '2.0', id,
           result: { content: [{ type: 'text', text: err.message }], structuredContent: { error: err.message }, isError: true },

@@ -21,7 +21,7 @@ export function createDispatcher({ db, getConfig }) {
   const active = { codex: 0, dsh: 0 };
   const writeLocks = new Set();
 
-  return function dispatch(kind, args, { allowEmptyPrompt = false } = {}) {
+  return function dispatch(kind, args, { allowEmptyPrompt = false, source = 'mcp' } = {}) {
     const runner = runners.get(kind);
     if (!runner) throw new DispatchError(`未知派单类型（kind）：${typeof kind === 'string' ? kind : '(缺失或非字符串)'}`);
     if (!args || typeof args !== 'object' || Array.isArray(args)) throw new DispatchError('派单参数必须是对象');
@@ -57,6 +57,7 @@ export function createDispatcher({ db, getConfig }) {
     const promise = runner({
       db,
       config,
+      source,
       mode: kind === 'codex_plan' ? 'plan' : 'exec',
       prompt,
       workdir,

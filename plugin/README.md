@@ -1,15 +1,15 @@
-# AI 三家数据中台 (`ai-hub`)
+# AI 三家数据中台 (`ai-hub` v1.7.0)
 
 本地多 CLI AI 编排与实时数据中台：
 
-- **Antigravity（小氖猫 / 小碳猫 / 小氢猫）**：总调度 + 前端规划与执行
-- **Codex CLI（GPT 6.2-sol）**：复杂后端规划与执行（`--sandbox read-only` / `workspace-write` + `--json` 实时流解析）
-- **DSH CLI（DeepSeek v4.1 Flash）**：严格只读审查与开工前侦察（`--profile headless` + Git 只读守卫）
+- **氖基米（Antigravity）**：总调度 + 前端规划与执行
+- **大肥龙（Codex CLI / GPT 6.2-sol）**：复杂后端规划与执行（`--sandbox read-only` / `workspace-write` + `--json` 实时流解析）
+- **大肥鱼（DSH CLI / DeepSeek v4.1 Flash）**：严格只读审查与开工前侦察（`--profile headless` + Git 只读守卫）
 
 ## 双界面支持
 
 1. **Antigravity 桌面端（原生 MCP App）**：在右侧辅助栏 `+` 菜单或左侧全局菜单点击 **「AI 中台」** 打开实时大屏，支持直接把任务结果发回主聊天窗。
-2. **CC GUI / 浏览器访问**：中台后台同时提供本地解耦 HTTP + SSE 服务（默认 `http://127.0.0.1:19889`），提供 `/api/state` 和 `/api/events`，方便后续接入 `@ccgui/plugin-sdk` 或浏览器实时监控。
+2. **CC GUI / 浏览器访问**：本地 HTTP + SSE 服务默认监听 `http://127.0.0.1:19889`。打开根路径会建立浏览器会话。本地客户端可从数据目录的 `hub-auth.json` 读取端口和令牌，并为 `/api/state`、`/api/events`、`/api/usage` 等请求设置 `Authorization: Bearer <token>`。
 
 ## 首次使用
 

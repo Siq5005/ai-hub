@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 import http from 'node:http';
+import { readHubAuth, resolveDataDir } from './config.mjs';
 
 const TERMINAL_STATES = new Set(['succeeded', 'failed', 'timeout', 'cancelled']);
 
 function parseArgs(argv) {
-  let port = Number(process.env.AI_HUB_HTTP_PORT) || 19889;
+  let port;
+  let token;
   let timeoutSec = 1800;
   const runIds = [];
 
@@ -14,6 +16,10 @@ function parseArgs(argv) {
       port = Number(argv[++i]) || port;
     } else if (arg.startsWith('--port=')) {
       port = Number(arg.slice('--port='.length)) || port;
+    } else if (arg === '--token' && argv[i + 1]) {
+      token = argv[++i];
+    } else if (arg.startsWith('--token=')) {
+      token = arg.slice('--token='.length);
     } else if (arg === '--timeout' && argv[i + 1]) {
       timeoutSec = Number(argv[++i]) || timeoutSec;
     } else if (arg.startsWith('--timeout=')) {
@@ -22,14 +28,17 @@ function parseArgs(argv) {
       runIds.push(arg);
     }
   }
-  return { port, timeoutSec, runIds: [...new Set(runIds)] };
+  return { port, token, timeoutSec, runIds: [...new Set(runIds)] };
 }
 
-function fetchJson(port, urlPath) {
+function fetchJson(port, urlPath, authorization) {
   return new Promise((resolve, reject) => {
-    const req = http.get({ host: '127.0.0.1', port, path: urlPath, timeout: 5000 }, (res) => {
+    const req = http.get({
+      host: '127.0.0.1', port, path: urlPath, timeout: 5000, headers: { Authorization: authorization },
+    }, (res) => {
       let body = '';
       res.setEncoding('utf8');
+      res.once('error', reject);
       res.on('data', (chunk) => {
         body += chunk;
       });
@@ -62,7 +71,7 @@ function formatRunOutput(run) {
   if (run.thread_id) headerParts.push(`thread_id=${run.thread_id}`);
   if (run.tokens_in || run.tokens_out) headerParts.push(`Tokens=${run.tokens_in}/${run.tokens_out}`);
   if (run.action === 'dsh_inspect') {
-    headerParts.push(`检出=${run.findings_count}`, `只读校验=${run.readonly_ok ? '通过' : '异常'}`);
+    headerParts.push(`检出=${run.findings_count}`, `只读校验=${run.readonly_ok === null ? '未校验' : run.readonly_ok ? '通过' : '异常'}`);
   } else if (run.action === 'codex_review') {
     headerParts.push(`阻断问题=${run.findings_count}`);
   }
@@ -75,11 +84,18 @@ function formatRunOutput(run) {
 }
 
 async function main() {
-  const { port, timeoutSec, runIds } = parseArgs(process.argv.slice(2));
+  const args = parseArgs(process.argv.slice(2));
+  const { timeoutSec, runIds } = args;
   if (runIds.length === 0) {
-    console.error('Usage: wait-run.mjs [--port 19889] [--timeout 1800] <run_id> [run_id2 ...]');
+    console.error('Usage: wait-run.mjs [--port 19889] [--token <token>] [--timeout 1800] <run_id> [run_id2 ...]');
     process.exit(2);
   }
+  const dataDir = resolveDataDir();
+  const auth = readHubAuth(dataDir);
+  const explicitToken = args.token || process.env.AI_HUB_TOKEN;
+  if (!explicitToken && !auth) throw new Error('找不到会话令牌，请启动 AI Hub 或设置 AI_HUB_TOKEN');
+  const port = args.port || auth?.port || Number(process.env.AI_HUB_HTTP_PORT) || 19889;
+  const authorization = () => `Bearer ${explicitToken || readHubAuth(dataDir)?.token || auth.token}`;
 
   const finished = new Map();
   let sseReq = null;
@@ -116,8 +132,8 @@ async function main() {
         blocks.push(formatRunOutput(run));
       }
     }
+    process.exitCode = allOk ? 0 : 1;
     process.stdout.write(`${blocks.join('\n\n' + '='.repeat(60) + '\n\n')}\n`);
-    process.exit(allOk ? 0 : 1);
   };
 
   const checkPending = async () => {
@@ -125,7 +141,7 @@ async function main() {
     for (const id of runIds) {
       if (finished.has(id)) continue;
       try {
-        const detail = await fetchJson(port, `/api/runs/${encodeURIComponent(id)}`);
+        const detail = await fetchJson(port, `/api/runs/${encodeURIComponent(id)}`, authorization());
         if (detail?.run && TERMINAL_STATES.has(detail.run.status)) {
           finished.set(id, detail.run);
         }
@@ -133,7 +149,7 @@ async function main() {
         // transient error while hub restarts; retry on next event/tick
       }
     }
-    if (finished.size === runIds.length) {
+    if (!closed && finished.size === runIds.length) {
       finishAndExit();
     }
   };
@@ -145,7 +161,7 @@ async function main() {
         host: '127.0.0.1',
         port,
         path: '/api/events',
-        headers: { Accept: 'text/event-stream' },
+        headers: { Accept: 'text/event-stream', Authorization: authorization() },
       },
       (res) => {
         res.setEncoding('utf8');
@@ -184,7 +200,8 @@ async function main() {
           }
         });
 
-        res.on('end', () => {
+        res.on('error', () => {});
+        res.on('close', () => {
           if (!closed) {
             reconnectTimer = setTimeout(connectSse, 1500);
           }
