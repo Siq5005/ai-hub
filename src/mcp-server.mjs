@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { PERSONA_PRESETS } from './adapters.mjs';
+import { ADAPTER_MODES, PERSONA_PRESETS } from './adapters.mjs';
 import { resolveDataDir } from './config.mjs';
 import { getDashboardHtmlPath, startCore } from './core-daemon.mjs';
 import { CONTRACT_KINDS, ContractInputError, USAGE_WINDOWS } from './db.mjs';
@@ -252,6 +252,26 @@ const TOOLS = [
       properties: { window: { type: 'string', enum: USAGE_WINDOWS, default: '7d' } },
     },
   },
+  {
+    name: 'adapter_dispatch',
+    title: 'Dispatch to a CLI Adapter',
+    description: 'Run Claude Code, Gemini CLI, or a configured custom CLI adapter.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        adapter_id: { type: 'string' },
+        mode: { type: 'string', enum: ADAPTER_MODES, default: 'plan' },
+        prompt: { type: 'string' },
+        workdir: { type: 'string' },
+        title: { type: 'string' },
+        resume_session_id: { type: 'string' },
+        async: { type: 'boolean' },
+        soft_wait_sec: { type: 'number', minimum: 0, maximum: 120 },
+        timeout_sec: { type: 'number', exclusiveMinimum: 0 },
+      },
+      required: ['adapter_id', 'prompt'],
+    },
+  },
   // --- App-only tools (hidden from model, called by MCP App UI) ---
   {
     name: 'app_get_dashboard_state',
@@ -291,6 +311,27 @@ const TOOLS = [
       properties: {
         codex: { type: 'object' },
         dsh: { type: 'object' },
+        claude: { type: 'object' },
+        gemini: { type: 'object' },
+        customAdapters: {
+          type: 'array', maxItems: 12,
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', pattern: '^[a-z][a-z0-9_-]{1,23}$' },
+              name: { type: 'string' },
+              bin: { type: 'string' },
+              modelLabel: { type: 'string' },
+              capabilities: { type: 'array', items: { type: 'string', enum: ADAPTER_MODES } },
+              readOnlyArgs: { type: 'array', maxItems: 32, items: { type: 'string' } },
+              execArgs: { type: 'array', maxItems: 32, items: { type: 'string' } },
+              envAllowPrefixes: { type: 'array', items: { type: 'string' } },
+              timeoutSec: { type: 'number', exclusiveMinimum: 0 },
+              enabled: { type: 'boolean' },
+            },
+            required: ['id', 'bin'],
+          },
+        },
         antigravity: { type: 'object' },
         concurrency: { type: 'object' },
         demoMode: { type: 'boolean' },
@@ -308,7 +349,7 @@ const TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        kind: { type: 'string', enum: DISPATCH_KINDS },
+        kind: { type: 'string', enum: DISPATCH_KINDS.filter((kind) => kind !== 'adapter_run') },
         prompt: { type: 'string' },
         workdir: { type: 'string' },
         check_type: { type: 'string' },
@@ -478,6 +519,20 @@ async function handleToolCall(name, args = {}) {
             isError: result.status !== 'succeeded',
           };
         },
+      });
+    }
+
+    case 'adapter_dispatch': {
+      const { adapter_id, mode, prompt, workdir, title, resume_session_id, async, soft_wait_sec, timeout_sec } = args;
+      return runWithSoftWait({
+        label: typeof adapter_id === 'string' ? adapter_id : 'CLI',
+        args: { adapter_id, mode, prompt, workdir, title, resume_session_id, async, soft_wait_sec, timeout_sec },
+        kind: 'adapter_run',
+        formatResult: (run) => ({
+          content: [{ type: 'text', text: run.output_text || run.error_text || run.summary }],
+          structuredContent: { run },
+          isError: run.status !== 'succeeded',
+        }),
       });
     }
 

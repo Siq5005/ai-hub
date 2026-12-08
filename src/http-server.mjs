@@ -8,6 +8,7 @@ import { getAdapterDescriptors, PERSONA_PRESETS } from './adapters.mjs';
 import { ConfigError, probeAllClis, saveConfig } from './config.mjs';
 import { createDispatcher, DispatchError } from './dispatch.mjs';
 import { ConflictError, ContractInputError, SessionInputError, USAGE_WINDOWS } from './db.mjs';
+import { canonicalizeDataDir } from './ipc.mjs';
 import { killRun } from './runners.mjs';
 import { buildSafeChildEnv, redactSecrets } from './security.mjs';
 import { APP_VERSION } from './version.mjs';
@@ -188,9 +189,10 @@ function workspaceDiff(root) {
 export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboardHtmlPath,
   dispatch = createDispatcher({ db, getConfig }), cancelJob = (id) => db.cancelAgentJob(id), submitTurn }) {
   const sseClients = new Set();
-  const conversationStreams = new Set();
+  const streams = new Map();
   const bootstrapTokens = new Map();
   const browserSessions = new Map();
+  const canonicalDataDir = canonicalizeDataDir(dataDir);
   const webDir = path.resolve(process.env.AI_HUB_WEB_DIR || [
     fileURLToPath(new URL('./web', import.meta.url)),
     fileURLToPath(new URL('../dist/web', import.meta.url)),
@@ -211,15 +213,34 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
     bootstrapTokens.set(token, expiresAt);
     return { token, expiresAt, url: `http://127.0.0.1:${port}/?bootstrap=${token}` };
   };
+  const registerStream = (res, sessionId, cleanup) => {
+    const unregister = () => {
+      res.off('close', unregister);
+      streams.delete(res);
+      cleanup();
+    };
+    streams.set(res, { sessionId, unregister });
+    res.once('close', unregister);
+  };
+  const closeStream = (res, { unregister }) => {
+    unregister();
+    if (!res.destroyed && !res.writableEnded) res.end();
+  };
+  const revokeSession = (sessionId) => {
+    if (!browserSessions.delete(sessionId)) return;
+    for (const [res, stream] of streams) {
+      if (stream.sessionId === sessionId) closeStream(res, stream);
+    }
+  };
   const issueSession = (res, oldSessionId) => {
-    browserSessions.delete(oldSessionId);
+    revokeSession(oldSessionId);
     const sessionId = randomBytes(32).toString('hex');
     const csrfToken = randomBytes(32).toString('hex');
     browserSessions.set(sessionId, { csrfToken, csrfBytes: Buffer.from(csrfToken) });
     return sendJson(res, 200, { ok: true, csrfToken }, { ...NO_STORE, 'Set-Cookie': sessionCookie(sessionId) });
   };
 
-  const streamConversation = (res, id, afterSeq) => {
+  const streamConversation = (res, id, afterSeq, sessionId) => {
     let history = db.listConversationEvents(id, { afterSeq });
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive',
@@ -236,13 +257,11 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
       history = db.listConversationEvents(id, { afterSeq });
     }
     db.on('conversation_event', push);
-    conversationStreams.add(res);
     res.write(': connected\n\n');
     const heartbeat = setInterval(() => res.write(': ping\n\n'), 20_000).unref();
-    res.once('close', () => {
+    registerStream(res, sessionId, () => {
       clearInterval(heartbeat);
       db.off('conversation_event', push);
-      conversationStreams.delete(res);
     });
   };
 
@@ -256,12 +275,13 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
       adapters: getAdapterDescriptors(config, clis),
       personaPresets: PERSONA_PRESETS,
       httpUrl: `http://127.0.0.1:${port}`,
+      dataDir: canonicalDataDir,
     };
   };
 
   const broadcast = (data) => {
     for (const res of sseClients) {
-      if (res.destroyed || res.writableEnded) sseClients.delete(res);
+      if (res.destroyed || res.writableEnded) streams.get(res).unregister();
       else res.write(data);
     }
   };
@@ -329,7 +349,7 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
         return sendJson(res, 401, AUTH_REQUIRED, NO_STORE);
       }
       if (req.method === 'POST' && pathname === '/api/auth/logout') {
-        browserSessions.delete(sessionId);
+        revokeSession(sessionId);
         return sendJson(res, 200, { ok: true }, { ...NO_STORE, 'Set-Cookie': sessionCookie('', true) });
       }
 
@@ -403,7 +423,7 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
         res.write(eventData('state', initialState));
         sseClients.add(res);
         const heartbeat = setInterval(() => res.write(': ping\n\n'), 15000).unref();
-        res.once('close', () => {
+        registerStream(res, session ? sessionId : undefined, () => {
           clearInterval(heartbeat);
           sseClients.delete(res);
         });
@@ -442,7 +462,7 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
               throw new SessionInputError('Invalid after_seq cursor');
             }
             const afterSeq = Math.max(Number(cursor), Number(lastEventId));
-            if (stream) return streamConversation(res, id, afterSeq);
+            if (stream) return streamConversation(res, id, afterSeq, session ? sessionId : undefined);
             const events = db.listConversationEvents(id, { afterSeq });
             return sendJson(res, 200, { events });
           }
@@ -572,9 +592,7 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
           clearTimeout(stateTimer);
           clearTimeout(logTimer);
           pendingLogs = [];
-          for (const res of sseClients) res.end();
-          sseClients.clear();
-          for (const res of conversationStreams) res.end();
+          for (const [res, stream] of streams) closeStream(res, stream);
           bootstrapTokens.clear();
           browserSessions.clear();
           const closed = new Promise((resolveClose) => server.close(resolveClose));

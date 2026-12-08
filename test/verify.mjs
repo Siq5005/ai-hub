@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
 import http from 'node:http';
+import net from 'node:net';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Readable } from 'node:stream';
 import { zstdCompressSync } from 'node:zlib';
@@ -23,6 +24,7 @@ const SPAWN_LOG = path.join(TMP_DIR, 'cli-invocations');
 const CODEX_PID = path.join(TMP_DIR, 'codex-held-pid');
 const RELEASE_CODEX = path.join(TMP_DIR, 'release-codex');
 const RELEASE_DSH = path.join(TMP_DIR, 'release-dsh');
+const RELEASE_CLAUDE = path.join(TMP_DIR, 'release-claude-session');
 const DATA_DIR = path.join(TMP_DIR, 'data');
 const DSH_SESSIONS_DIR = path.join(TMP_DIR, 'dsh-sessions');
 const ANTIGRAVITY_BRAIN_DIR = path.join(TMP_DIR, 'antigravity-brain');
@@ -129,11 +131,82 @@ exit 0
   { mode: 0o755 }
 );
 
+function writeMockAdapter(id, script) {
+  const bin = path.join(MOCK_BIN_DIR, `mock-${id}`);
+  fs.writeFileSync(bin, `#!${process.execPath}
+const args = process.argv.slice(2);
+if (args[0] === '--version') {
+  console.log('${id} fixture 1.0');
+  process.exit(0);
+}
+const emit = (event) => console.log(JSON.stringify(event));
+${script}
+if (args.some((arg) => arg.includes('HOLD_ADAPTER_TEST'))) setInterval(() => {}, 1000);
+`, { mode: 0o755 });
+  return bin;
+}
+
+const mockClaude = writeMockAdapter('claude', String.raw`
+const resume = args.includes('--resume') ? args[args.indexOf('--resume') + 1] : '';
+const permission = args[args.indexOf('--permission-mode') + 1];
+const prompt = args.at(-1);
+const reordered = prompt.match(/SESSION_ORDER_(OLDER|NEWER)/);
+const session_id = resume || (reordered ? 'claude-' + reordered[1].toLowerCase()
+  : permission === 'acceptEdits' ? 'claude-write-001' : 'claude-read-001');
+emit({ type: 'system', subtype: 'init', session_id });
+emit({ type: 'assistant', message: { id: 'msg_1', content: [
+  { type: 'text', text: 'Claude assistant text' }, { type: 'tool_use', input: { hidden: 'INTERNAL_JSON' } },
+], usage: { input_tokens: 4, output_tokens: 1 } } });
+if (!prompt.includes('ASSISTANT_ONLY')) {
+  emit({ type: 'result', session_id, result: '## Claude report\n\n' +
+    JSON.stringify({ resume, permission, args, env: process.env.CLAUDE_TEST_LABEL, prompt }),
+    usage: { input_tokens: 40, output_tokens: 20, cache_read_input_tokens: 10, cache_creation_input_tokens: 5 },
+  });
+}
+if (reordered?.[1] === 'OLDER') {
+  const wait = setInterval(() => {
+    if (require('node:fs').existsSync(${JSON.stringify(RELEASE_CLAUDE)})) clearInterval(wait);
+  }, 10);
+}
+`);
+const mockGemini = writeMockAdapter('gemini', String.raw`
+const prompt = args[0] === '-p' ? args[1] : args[0].slice('--prompt='.length);
+if (prompt.includes('PLAIN_GEMINI')) {
+  process.stdout.write('## Gemini text\n\nFallback output');
+} else {
+  emit({ type: 'init', session_id: 'gemini-non-resumable' });
+  emit({ type: 'message', role: 'user', content: 'Do not include this user echo' });
+  emit({ type: 'message', role: 'assistant', content: '## Gemini ' });
+  emit({ type: 'message', role: 'assistant', content: 'report', delta: true });
+  if (prompt.includes('GEMINI_ERROR')) {
+    emit({ type: 'result', status: 'error', error: { message: 'Gemini error from stream' } });
+  } else {
+    emit({ type: 'result', status: 'success', stats: { models: {
+      flash: { tokens: { prompt: 16, candidates: 7 } },
+      pro: { tokens: { input: 8, output: 3 } },
+    } } });
+  }
+}
+`);
+const mockCustom = writeMockAdapter('custom', String.raw`
+console.log('## Custom report');
+console.log(JSON.stringify({ args, env: process.env.MYTOOL_TEST_LABEL }));
+if (process.env.MYTOOL_SECRET) console.log(process.env.MYTOOL_SECRET);
+if (args.some((arg) => arg.includes('PEM_ADAPTER_TEST'))) {
+  console.error('-----BEGIN' + ' PRIVATE KEY-----\ntest-adapter-private-material\n-----END' + ' PRIVATE KEY-----');
+}
+`);
+const customAdapter = {
+  id: 'mytool', name: 'My CLI', bin: path.basename(mockCustom), modelLabel: 'Fixture Model',
+  readOnlyArgs: ['inspect', '{{prompt}}', '--last'], execArgs: [],
+  envAllowPrefixes: ['MYTOOL_'],
+};
+
 function startMcpClient(port, dataDir = DATA_DIR, { cli = false, extraEnv = {} } = {}) {
   const env = { ...process.env, AI_HUB_HTTP_PORT: String(port), ...extraEnv };
   if (SKIP_HTTP_CHECK) env.AI_HUB_INPROCESS_CORE = '1';
   else delete env.AI_HUB_INPROCESS_CORE;
-  for (const key of ['AI_HUB_CODEX_BIN', 'AI_HUB_DSH_BIN', 'AI_HUB_DEMO_MODE', 'AI_HUB_APP_HTML',
+  for (const key of ['AI_HUB_CODEX_BIN', 'AI_HUB_DSH_BIN', 'AI_HUB_CLAUDE_BIN', 'AI_HUB_GEMINI_BIN', 'AI_HUB_DEMO_MODE', 'AI_HUB_APP_HTML',
     'AI_HUB_PERSONA', 'AI_HUB_EXTRA_PATHS']) delete env[key];
   const entry = cli ? [CLI, 'mcp'] : [START_SCRIPT];
   const child = spawn(cli ? process.execPath : 'bash', [...entry, `--data_dir=${dataDir}`], {
@@ -305,7 +378,7 @@ function checkDbMigration(HubDatabase) {
     const secondary = new HubDatabase(dataDir);
     try {
       assert.equal(secondary.isPrimaryOwner, false);
-      assert.equal(secondary.db.prepare('PRAGMA user_version').get().user_version, 3);
+      assert.equal(secondary.db.prepare('PRAGMA user_version').get().user_version, 4);
       checkLegacyContract(secondary);
       assert.deepEqual(secondary.db.prepare(`
         SELECT id, status, execution_kind, usage_state, source, thread_id FROM runs ORDER BY id
@@ -373,7 +446,7 @@ function checkV3Database(HubDatabase, ConflictError) {
 
   const db = new HubDatabase(dataDir);
   try {
-    assert.equal(db.db.prepare('PRAGMA user_version').get().user_version, 3);
+    assert.equal(db.db.prepare('PRAGMA user_version').get().user_version, 4);
     assert.deepEqual(db.getRunDetail(historical.id).run, finished);
     assert.equal(db.getRunDetail(historical.id).logs[0].line, 'Legacy log');
     assert.equal(db.getContract(contract.id).revisions[0].content, 'V2 revision');
@@ -493,6 +566,78 @@ function checkV3Database(HubDatabase, ConflictError) {
   }
 }
 
+function checkAdapterSessionMigration(HubDatabase) {
+  const dir = path.join(TMP_DIR, 'session-ordering-migration');
+  const db = new HubDatabase(dir);
+  let session;
+  let latest;
+  try {
+    const workspace = db.upsertWorkspace({ root_path: TMP_DIR, name: 'Migration workspace' });
+    const conversation = db.createConversation({ workspace_id: workspace.id, title: 'Session history' });
+    const { turn } = db.submitTurn({ conversation_id: conversation.id, prompt: 'Earlier plan' });
+    const { turn: later } = db.submitTurn({ conversation_id: conversation.id, prompt: 'Later plan' });
+    const job = { conversation_id: conversation.id, agent_id: 'claude', adapter_id: 'claude', action: 'adapter_run' };
+    db.createAgentJob({ ...job, turn_id: later.id, status: 'succeeded', run_id: 'latest-run' });
+    session = { conversation_id: conversation.id, workspace_id: workspace.id, adapter_id: 'claude', agent_slot: 'worker' };
+    latest = db.setAdapterSession({ ...session, native_session_id: 'latest-session', last_run_id: 'latest-run' },
+      { turnSeq: later.seq });
+    assert.equal(later.seq, turn.seq + 1);
+    db.db.exec('ALTER TABLE adapter_sessions DROP COLUMN last_turn_seq; PRAGMA user_version = 3;');
+  } finally {
+    db.close();
+  }
+  const migrated = new HubDatabase(dir);
+  try {
+    assert.equal(migrated.db.prepare('PRAGMA user_version').get().user_version, 4);
+    assert.deepEqual(migrated.getAdapterSession(session), latest);
+  } finally {
+    migrated.close();
+  }
+}
+
+async function checkIpcAdapterProtocol() {
+  const { connectCore, resolveSocketPath } = await fromBuild('ipc');
+  const dataDir = fs.mkdtempSync(path.join(TMP_DIR, 'ipc-protocol-'));
+  const socketPath = resolveSocketPath(dataDir);
+  const realStat = fs.lstatSync;
+  const realConnect = net.createConnection;
+  const sockets = [];
+  let protocolVersion = 1;
+  try {
+    fs.lstatSync = (file, ...args) => file === socketPath
+      ? { isSocket: () => true, uid: process.getuid?.(), mode: 0o600 }
+      : realStat(file, ...args);
+    net.createConnection = ({ path: requestedPath }) => {
+      assert.equal(requestedPath, socketPath);
+      const socket = Object.assign(new EventEmitter(), {
+        write(frame) {
+          const { id, method } = JSON.parse(frame);
+          assert.equal(method, 'core.hello');
+          const result = { protocolVersion, canonicalDataDir: fs.realpathSync(dataDir) };
+          queueMicrotask(() => this.emit('data', Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n')));
+        },
+        destroy() {
+          this.destroyed = true;
+          this.emit('close');
+        },
+      });
+      sockets.push(socket);
+      queueMicrotask(() => socket.emit('connect'));
+      return socket;
+    };
+    await assert.rejects(connectCore({ dataDir }), /protocol or data directory mismatch/);
+    assert.equal(sockets[0].destroyed, true);
+    protocolVersion = 2;
+    const core = await connectCore({ dataDir });
+    assert.equal(core.hello.protocolVersion, 2);
+    core.close();
+  } finally {
+    net.createConnection = realConnect;
+    fs.lstatSync = realStat;
+  }
+  console.log('✓ IPC client disconnects legacy cores and accepts protocol 2');
+}
+
 async function checkCliInitAndSocketPaths() {
   const { resolveSocketPath } = await import('../src/ipc.mjs');
   const dataDir = path.join(TMP_DIR, 'cli init');
@@ -555,7 +700,7 @@ function checkContractMigrationAndRevisions(HubDatabase, ConflictError) {
   const db = new HubDatabase(dir);
   const secondary = new HubDatabase(dir);
   try {
-    assert.equal(db.db.prepare('PRAGMA user_version').get().user_version, 3);
+    assert.equal(db.db.prepare('PRAGMA user_version').get().user_version, 4);
     checkLegacyContract(db);
     const initial = db.getContract('old-contract');
     const updated = secondary.upsertContract({
@@ -1013,6 +1158,48 @@ async function eventually(check) {
   assert.fail('Timed out waiting for the expected state');
 }
 
+async function openSseStream({ server, origin, route, headers, onData }) {
+  let closed = false;
+  if (server) {
+    const res = Object.assign(new EventEmitter(), {
+      writeHead(status, headers) {
+        assert.equal(status, 200);
+        assert.match(headers['Content-Type'], /^text\/event-stream/);
+      },
+      write(text) {
+        assert.equal(closed, false, 'SSE stream received a write after end');
+        onData(text);
+      },
+      end() {
+        if (closed) return;
+        closed = true;
+        this.writableEnded = true;
+        this.emit('close');
+      },
+    });
+    const req = Object.assign(Readable.from([]), { method: 'GET', url: route,
+      headers: { ...headers, host: new URL(origin).host } });
+    server.emit('request', req, res);
+    return { get closed() { return closed; }, close: () => res.end() };
+  }
+  const controller = new AbortController();
+  const response = await fetch(origin + route, {
+    headers, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
+  });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type'), /^text\/event-stream/);
+  const read = (async () => {
+    try {
+      for await (const text of response.body.pipeThrough(new TextDecoderStream())) onData(text);
+      closed = true;
+    } catch (err) {
+      if (!controller.signal.aborted) throw err;
+    }
+  })();
+  read.catch(() => {});
+  return { get closed() { return closed; }, async close() { controller.abort(); await read; } };
+}
+
 async function openConversationStream({ server, origin, token, route, headers = {} }) {
   const events = [];
   let buffer = '';
@@ -1031,36 +1218,42 @@ async function openConversationStream({ server, origin, token, route, headers = 
       events.push(event);
     }
   };
-  const auth = { authorization: 'Bearer ' + token, ...headers };
-  if (server) {
-    const res = Object.assign(new EventEmitter(), {
-      writeHead(status, headers) {
-        assert.equal(status, 200);
-        assert.match(headers['Content-Type'], /^text\/event-stream/);
-      },
-      write: append,
-      end() { this.emit('close'); },
-    });
-    const req = Object.assign(Readable.from([]), { method: 'GET', url: route,
-      headers: { ...auth, host: new URL(origin).host } });
-    server.emit('request', req, res);
-    return { events, close: () => res.end() };
+  const stream = await openSseStream({ server, origin, route,
+    headers: { authorization: 'Bearer ' + token, ...headers }, onData: append });
+  return { events, close: stream.close };
+}
+
+async function checkLogoutStreams({ request, server, origin, token, conversationId }) {
+  const login = await request('POST', '/api/auth/login', { token }, { origin });
+  assert.equal(login.status, 200);
+  const cookie = (login.headers['Set-Cookie'] ?? login.headers['set-cookie']).split(';', 1)[0];
+  const browser = { cookie, origin };
+  const bearer = { authorization: 'Bearer ' + token };
+  const route = '/api/v3/conversations/' + conversationId;
+  const paths = ['/api/events', route + '/stream'];
+  const output = { browser: ['', ''], service: ['', ''] };
+  const open = (client, headers) => Promise.all(paths.map((route, index) =>
+    openSseStream({ server, origin, route, headers, onData: (text) => { output[client][index] += text; } })));
+  const loggedOut = await open('browser', browser);
+  const service = await open('service', bearer);
+  try {
+    await eventually(() => output.browser.every(Boolean) && output.service.every(Boolean));
+    const logout = await request('POST', '/api/auth/logout', {}, { ...browser, 'x-ai-hub-csrf': login.body.csrfToken });
+    assert.equal(logout.status, 200);
+    if (server) assert.ok(loggedOut.every(({ closed }) => closed));
+    else await eventually(() => loggedOut.every(({ closed }) => closed));
+    const receivedBefore = [...output.browser];
+    for (const url of paths) assert.equal((await request('GET', url, null, browser)).status, 401);
+    const marker = 'Private turn after browser logout';
+    const posted = await request('POST', route + '/turns', { mode: 'plan', prompt: marker }, bearer);
+    assert.equal(posted.status, 201);
+    await eventually(() => output.service.every((text) => text.includes(marker)));
+    assert.ok(service.every(({ closed }) => !closed));
+    assert.deepEqual(output.browser, receivedBefore);
+  } finally {
+    await Promise.all([...loggedOut, ...service].map((stream) => stream.close()));
   }
-  const controller = new AbortController();
-  const response = await fetch(origin + route, {
-    headers: auth, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
-  });
-  assert.equal(response.status, 200);
-  assert.match(response.headers.get('content-type'), /^text\/event-stream/);
-  const read = (async () => {
-    try {
-      for await (const text of response.body.pipeThrough(new TextDecoderStream())) append(text);
-    } catch (err) {
-      if (!controller.signal.aborted) throw err;
-    }
-  })();
-  read.catch(() => {});
-  return { events, async close() { controller.abort(); await read; } };
+  console.log('✓ Logout closes both browser SSE streams while authenticated service streams keep receiving events');
 }
 
 async function checkWarRoom(request, openStream, dataDir) {
@@ -1322,6 +1515,174 @@ async function checkWorkspaceDiff(request) {
   console.log('✓ Workspace Git status and numstat, diff redaction and byte cap, and non-Git fallback');
 }
 
+async function checkPluggableAdapterWarRoom(request, dataDir) {
+  const before = fs.readFileSync(path.join(dataDir, 'config.json'), 'utf8');
+  for (const [patch, message] of [
+    [{ claude: { extraArgs: ['--mcp-config=file'] } }, /claude.extraArgs/],
+    [{ gemini: { extraArgs: ['--approval-mode', 'yolo'] } }, /gemini.extraArgs/],
+    [{ customAdapters: [{ ...customAdapter, envAllowPrefixes: ['AWS_'] }] }, /envAllowPrefixes/],
+  ]) {
+    const response = await request('POST', '/api/config', patch);
+    assert.equal(response.status, 400);
+    assert.match(response.body.error, message);
+  }
+  assert.equal(fs.readFileSync(path.join(dataDir, 'config.json'), 'utf8'), before);
+  const configured = await request('POST', '/api/config', {
+    claude: { bin: mockClaude, enabled: true, extraArgs: ['--model', 'fixture'] },
+    gemini: { bin: mockGemini, enabled: true },
+    customAdapters: [customAdapter, { ...customAdapter, id: 'offtool', enabled: false }],
+    extraPaths: [MOCK_BIN_DIR],
+  });
+  assert.equal(configured.status, 200, JSON.stringify(configured.body));
+  const descriptors = configured.body.adapters;
+  assert.equal(descriptors.find(({ id }) => id === 'mytool').resolvedBin, mockCustom);
+  assert.equal(descriptors.find(({ id }) => id === 'offtool').enabled, false);
+
+  const workspaces = '/api/v3/workspaces';
+  const conversations = '/api/v3/conversations';
+  const root = path.join(TMP_DIR, 'new-adapter-workspace');
+  fs.mkdirSync(root);
+  const workspace = (await request('POST', workspaces, { root_path: root, name: 'Adapter workspace' })).body.workspace;
+  const { conversation } = (await request('POST', conversations, { workspace_id: workspace.id, title: 'CLI adapters' })).body;
+  const route = conversations + '/' + conversation.id;
+  const submit = (body) => request('POST', route + '/turns', body);
+  const resultFor = (id) => eventually(async () => {
+    const detail = (await request('GET', route)).body;
+    const turn = detail.turns.find((entry) => entry.id === id);
+    if (turn.status === 'running') return;
+    const jobs = detail.jobs.filter((job) => job.turn_id === id);
+    const [message] = detail.messages.filter((entry) => entry.turn_id === id && entry.role !== 'user');
+    return { turn, jobs, message, sessions: detail.sessions };
+  });
+  const run = async (prompt, mode = 'plan') => {
+    const response = await submit({ prompt, mode });
+    assert.equal(response.status, 201, JSON.stringify(response.body));
+    const result = await resultFor(response.body.turn.id);
+    assert.equal(result.turn.status, 'succeeded', JSON.stringify(result.jobs));
+    return result;
+  };
+  const loadRun = async ({ jobs: [job] }) => (await request('GET', '/api/runs/' + job.run_id)).body.run;
+  const outputData = (text) => JSON.parse(text.split('\n\n')[1]);
+  const first = await run('@claude Plan a change');
+  const written = await loadRun(first);
+  assert.deepEqual([written.agent_id, written.thread_id, written.tokens_in, written.tokens_out, written.usage_state],
+    ['claude', 'claude-read-001', 55, 20, 'reported']);
+  assert.deepEqual(outputData(written.output_text).args,
+    ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'plan', '--model', 'fixture', '@claude Plan a change']);
+  assert.equal(first.sessions[0].native_session_id, 'claude-read-001');
+  const follow = await run('@CLAUDE Continue the plan', 'review');
+  assert.equal(outputData(follow.message.content).resume, 'claude-read-001');
+  assert.equal(follow.sessions[0].last_run_id, follow.jobs[0].run_id);
+  const exec = await run('@claude Implement the plan', 'exec');
+  assert.deepEqual([outputData(exec.message.content).permission, outputData(exec.message.content).resume], ['acceptEdits', '']);
+  assert.deepEqual(exec.sessions.map(({ permission_level }) => permission_level), ['read-only', 'workspace-write']);
+  const resumedExec = await run('@claude Continue implementing', 'exec');
+  assert.equal(outputData(resumedExec.message.content).resume, 'claude-write-001');
+
+  const older = await submit({ prompt: '@claude SESSION_ORDER_OLDER', mode: 'plan', resume: false });
+  assert.equal(older.status, 201);
+  const [olderJob] = older.body.jobs;
+  try {
+    await eventually(async () => (await loadRun(older.body)).thread_id === 'claude-older');
+    const newer = await submit({ prompt: '@claude SESSION_ORDER_NEWER', mode: 'plan', resume: false });
+    assert.equal(newer.status, 201);
+    const newResult = await resultFor(newer.body.turn.id);
+    const [newerJob] = newResult.jobs;
+    assert.equal(newResult.turn.status, 'succeeded');
+    assert.equal((await loadRun(older.body)).status, 'running');
+    const readBinding = ({ sessions }) => sessions.find(({ permission_level }) => permission_level === 'read-only');
+    const latest = readBinding(newResult);
+    assert.deepEqual([latest.native_session_id, latest.last_run_id, latest.last_turn_seq],
+      ['claude-newer', newerJob.run_id, newResult.turn.seq]);
+    fs.writeFileSync(RELEASE_CLAUDE, '');
+    const lateResult = await resultFor(older.body.turn.id);
+    assert.equal(lateResult.turn.status, 'succeeded');
+    assert.deepEqual(readBinding(lateResult), latest);
+    assert.equal(outputData((await run('@claude Resume the newest plan')).message.content).resume, 'claude-newer');
+  } finally {
+    await request('POST', '/api/v3/jobs/' + olderJob.id + '/cancel', {});
+    fs.rmSync(RELEASE_CLAUDE, { force: true });
+  }
+
+  const otherRoot = path.join(TMP_DIR, 'adapter-alternate-workspace');
+  fs.mkdirSync(otherRoot);
+  const other = (await request('POST', workspaces, { root_path: otherRoot, name: 'Other workspace' })).body.workspace;
+  const raw = new DatabaseSync(path.join(dataDir, 'hub.sqlite'));
+  try {
+    raw.prepare('UPDATE conversations SET workspace_id = ? WHERE id = ?').run(other.id, conversation.id);
+    const fresh = await run('@claude Plan in a different workspace');
+    assert.equal(outputData(fresh.message.content).resume, '');
+    assert.deepEqual(fresh.sessions.filter(({ permission_level }) => permission_level === 'read-only')
+      .map(({ workspace_id }) => workspace_id), [workspace.id, other.id]);
+  } finally {
+    raw.prepare('UPDATE conversations SET workspace_id = ? WHERE id = ?').run(workspace.id, conversation.id);
+    raw.close();
+  }
+  const gemini = await loadRun(await run('@gemini Review this', 'review'));
+  assert.deepEqual([gemini.agent_id, gemini.output_text, gemini.tokens_in, gemini.tokens_out, gemini.usage_state, gemini.thread_id],
+    ['gemini', '## Gemini report', 24, 10, 'reported', '']);
+  const customPrompt = '@mytool Inspect $HOME; $(echo fixture)';
+  const custom = await loadRun(await run(customPrompt, 'inspect'));
+  assert.equal(custom.agent_id, 'mytool');
+  assert.deepEqual(JSON.parse(custom.output_text.split('\n')[1]).args, ['inspect', customPrompt, '--last']);
+  assert.equal(custom.usage_state, 'unknown');
+  assert.equal((await submit({ prompt: 'Disabled target', targets: ['offtool'] })).status, 400);
+  const direct = await request('POST', '/api/dispatch', {
+    kind: 'adapter_run', adapter_id: 'gemini', prompt: 'PLAIN_GEMINI', workdir: root, title: 'HTTP adapter dispatch',
+  });
+  assert.equal(direct.status, 202);
+  assert.equal(direct.body.kind, 'adapter_run');
+  const directRun = await eventually(async () => {
+    const { body } = await request('GET', '/api/state');
+    return body.recentRuns.find(({ title, status }) => title === 'HTTP adapter dispatch' && status === 'succeeded');
+  });
+  assert.equal(directRun.agent_id, 'gemini');
+  const everyone = await run('@all Inspect this', 'inspect');
+  assert.deepEqual(everyone.jobs.map(({ adapter_id }) => adapter_id), ['codex', 'dsh', 'claude', 'gemini', 'mytool']);
+
+  const explicitBlind = await submit({ prompt: 'Compare plans independently', mode: 'blind_plan', targets: ['claude', 'gemini'] });
+  assert.equal(explicitBlind.status, 201);
+  const explicitResult = await resultFor(explicitBlind.body.turn.id);
+  assert.equal(explicitResult.turn.status, 'succeeded');
+  assert.deepEqual(explicitResult.jobs.map(({ adapter_id }) => adapter_id), ['claude', 'gemini']);
+  assert.equal(explicitResult.message.role, 'blind_compare');
+  for (const targets of [[], ['claude']]) {
+    const invalid = await submit({ prompt: '@claude @gemini Compare plans', mode: 'blind_plan', targets });
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.body.error, 'Double-blind mode requires at least 2 distinct CLI adapter targets');
+  }
+  const unsupported = await submit({ prompt: 'Compare reviews', mode: 'blind_review', targets: ['claude', 'mytool'] });
+  assert.equal(unsupported.status, 400);
+  assert.match(unsupported.body.error, /mytool does not support mode review/);
+  assert.equal((await request('GET', route)).body.turns.at(-1).id, explicitBlind.body.turn.id);
+
+  const blind = await submit({ prompt: '@codex @claude HOLD_ADAPTER_TEST Compare the plans', mode: 'blind_plan' });
+  assert.equal(blind.status, 201);
+  assert.deepEqual(blind.body.jobs.map(({ adapter_id, status }) => [adapter_id, status]),
+    [['codex', 'running'], ['claude', 'running']]);
+  const [codexJob, claudeJob] = blind.body.jobs;
+  const pending = await eventually(async () => {
+    const { jobs } = (await request('GET', route)).body;
+    if (jobs.find(({ id }) => id === codexJob.id).status === 'succeeded') return jobs.find(({ id }) => id === claudeJob.id);
+  });
+  assert.equal(pending.status, 'running');
+  assert.equal((await request('POST', '/api/v3/jobs/' + claudeJob.id + '/cancel', {})).body.job.status, 'cancelled');
+  assert.equal((await resultFor(blind.body.turn.id)).turn.status, 'cancelled');
+  const compared = await run('@codex @claude Compare independently', 'blind_plan');
+  assert.equal(compared.message.role, 'blind_compare');
+  assert.match(compared.message.content, /Mock Codex Plan[\s\S]*Claude report/);
+  assert.match(compared.message.content, /"resume":""/);
+  assert.deepEqual(compared.sessions, everyone.sessions);
+  assert.deepEqual((await run('@claude @gemini Compare these reviews', 'blind_review')).jobs.map(({ adapter_id }) => adapter_id),
+    ['claude', 'gemini']);
+  assert.deepEqual((await run('@claude Compare using the default pair', 'blind_plan')).jobs.map(({ adapter_id }) => adapter_id),
+    ['codex', 'dsh']);
+  const agents = (await request('GET', '/api/state')).body.agents;
+  assert.deepEqual(agents.filter(({ id }) => ['claude', 'gemini', 'mytool'].includes(id)).map(({ id }) => id).sort(),
+    ['claude', 'gemini', 'mytool']);
+  console.log('✓ HTTP adapter config and War Room routing, isolated Claude resume and parallel blind comparisons');
+}
+
 async function checkStep2Http(saveConfig) {
   const { startCore } = await fromBuild('core-daemon');
   const { HubDatabase } = await fromBuild('db');
@@ -1337,7 +1698,8 @@ async function checkStep2Http(saveConfig) {
   fs.writeFileSync(path.join(assets, 'style.css'), 'main { display: block }');
   fs.writeFileSync(path.join(webDir, 'private.txt'), 'outside the assets directory');
   fs.symlinkSync(path.join(webDir, 'private.txt'), path.join(assets, 'escape.js'));
-  saveConfig(dataDir, { codex: { bin: mockCodex }, dsh: { bin: mockDsh }, httpPort: 29789 });
+  saveConfig(dataDir, { codex: { bin: mockCodex }, dsh: { bin: mockDsh }, claude: { enabled: false },
+    gemini: { enabled: false }, httpPort: 29789 });
   const previousDb = new HubDatabase(dataDir);
   let interrupted;
   try {
@@ -1353,6 +1715,8 @@ async function checkStep2Http(saveConfig) {
   }
   let server;
   let core;
+  const dataDirAlias = path.join(TMP_DIR, 'step-2-core-alias');
+  fs.symlinkSync(dataDir, dataDirAlias);
   try {
     process.env.AI_HUB_WEB_DIR = webDir;
     if (SKIP_HTTP_CHECK) {
@@ -1363,12 +1727,13 @@ async function checkStep2Http(saveConfig) {
       };
     }
     try {
-      core = await startCore({ dataDir, useSocket: false });
+      core = await startCore({ dataDir: dataDirAlias, useSocket: false });
     } finally {
       http.Server.prototype.listen = originalListen;
     }
     const { httpUrl: origin } = core.hello;
     assert.ok(origin, core.hello.httpError);
+    assert.equal(core.hello.protocolVersion, 2);
     const recovered = core.request('core.getConversation', { id: interrupted.turn.conversation_id });
     assert.equal(recovered.turns[0].status, 'failed');
     assert.equal(recovered.jobs[0].status, 'failed');
@@ -1376,6 +1741,8 @@ async function checkStep2Http(saveConfig) {
     const { token } = JSON.parse(fs.readFileSync(path.join(dataDir, 'hub-auth.json')));
     const request = server ? simulatedHttpRequest(server, new URL(origin).host, token) : liveHttpRequest(origin, token);
     await checkBrowserAuth(request, () => core.request('core.createBootstrapToken'), origin, token);
+    assert.equal((await request('GET', '/api/state')).body.dataDir, fs.realpathSync(dataDir));
+    await checkLogoutStreams({ request, server, origin, token, conversationId: interrupted.turn.conversation_id });
     assert.equal((await request('GET', '/', null, {})).body, fs.readFileSync(index, 'utf8'));
     assert.equal((await request('GET', '/runs/run_fixture', null, {})).body, fs.readFileSync(index, 'utf8'));
     for (const [name, type] of [['entry.js', 'text/javascript'], ['style.css', 'text/css']]) {
@@ -1390,7 +1757,8 @@ async function checkStep2Http(saveConfig) {
     fs.unlinkSync(index);
     const fallback = await request('GET', '/runs/run_fixture', null, {});
     assert.equal(fallback.status, 200);
-    assert.ok(fallback.body.includes('AI 三家数据中台'));
+    assert.ok(fallback.body.includes('AI Hub · Multi-Agent Workspace'));
+    assert.ok(fallback.body.includes('<div id="root">'));
     assert.ok(!fallback.body.includes(token));
     console.log('✓ Bootstrap exchange, browser session and CSRF, static SPA serving and path confinement');
 
@@ -1404,6 +1772,7 @@ async function checkStep2Http(saveConfig) {
     }
     await checkWarRoom(request, (route) => openConversationStream({ server, origin, token, route }), dataDir);
     await checkWorkspaceDiff(request);
+    await checkPluggableAdapterWarRoom(request, dataDir);
   } finally {
     await core?.close();
     if (previousWebDir === undefined) delete process.env.AI_HUB_WEB_DIR;
@@ -1547,14 +1916,14 @@ function checkDatabasePersonas(HubDatabase, presets) {
   console.log('✓ Fresh persona seeding, legacy and custom name preservation, and forced switching');
 }
 
-function checkAdapterRegistry({ ADAPTER_REGISTRY, getAdapterDescriptors }, config, clis) {
+function checkAdapterRegistry({ ADAPTER_REGISTRY, getAdapterDescriptors, PERSONA_PRESETS }, config, clis) {
   const expected = [
     ['antigravity', 'host', 'agy_plan', 'host-managed', [], 'antigravity_transcript', null],
     ['codex', 'cli', 'codex_exec', 'read-only / workspace-write', ['CODEX_', 'OPENAI_'], 'codex_jsonl', config.codex.execTimeoutSec],
     ['dsh', 'cli', 'dsh_inspect', 'read-only (profile + Git guard)', ['DSH_', 'DEEPSEEK_'], 'dsh_session', config.dsh.timeoutSec],
   ];
   const descriptors = getAdapterDescriptors(config, clis);
-  assert.deepEqual(descriptors.map(({ id }) => id), expected.map(([id]) => id));
+  assert.deepEqual(descriptors.map(({ id }) => id), [...expected.map(([id]) => id), 'claude', 'gemini']);
   for (const [id, kind, capability, sandbox, envAllowPrefixes, usageSource, timeoutSec] of expected) {
     const adapter = ADAPTER_REGISTRY[id];
     assert.equal(adapter.id, id);
@@ -1564,11 +1933,225 @@ function checkAdapterRegistry({ ADAPTER_REGISTRY, getAdapterDescriptors }, confi
     assert.deepEqual(adapter.envAllowPrefixes, envAllowPrefixes);
     assert.equal(adapter.usageSource, usageSource);
     const { found, version, resolvedPath, modelLabel } = clis[id];
-    assert.deepEqual(descriptors.find((entry) => entry.id === id), {
+    const { name, supportsResume, enabled, bin, resolvedBin, isCustom, ...legacyFields } = descriptors.find((entry) => entry.id === id);
+    assert.deepEqual(legacyFields, {
       ...adapter, found, version, resolvedPath, modelLabel, timeoutSec,
     });
+    assert.deepEqual([name, supportsResume, enabled, bin, resolvedBin, isCustom],
+      [PERSONA_PRESETS.default[id].name, id === 'codex', true, clis[id].bin, resolvedPath, false]);
   }
   console.log('✓ Adapter capabilities, sandbox, child environment, usage sources and runtime fields');
+}
+
+async function checkPluggableAdapterConfig() {
+  const [{ getAdapterDescriptor, listCliAdapterIds, validateCustomAdapters },
+    { buildSafeChildEnv, validateExtraArgs, isValidSessionId },
+    { loadConfig, saveConfig, probeBinary, probeAllClis }] =
+    await Promise.all(['adapters', 'security', 'config'].map(fromBuild));
+  const dataDir = path.join(TMP_DIR, 'adapter-config');
+  const config = saveConfig(dataDir, {
+    claude: { bin: mockClaude }, gemini: { bin: mockGemini },
+    extraPaths: [MOCK_BIN_DIR], customAdapters: [customAdapter],
+  });
+  assert.deepEqual(loadConfig(dataDir), config);
+  const clis = probeAllClis(config);
+  assert.deepEqual(listCliAdapterIds(), ['codex', 'dsh', 'claude', 'gemini']);
+  assert.deepEqual(listCliAdapterIds(config), ['codex', 'dsh', 'claude', 'gemini', 'mytool']);
+  assert.equal(getAdapterDescriptor('missing', config, clis), undefined);
+  for (const [id, name, sandbox, envAllowPrefixes, supportsResume, bin] of [
+    ['claude', 'Claude Code', 'permission-mode', ['ANTHROPIC_', 'CLAUDE_'], true, mockClaude],
+    ['gemini', 'Gemini CLI', 'cli-sandbox', ['GEMINI_', 'GOOGLE_'], false, mockGemini],
+  ]) {
+    assert.deepEqual(getAdapterDescriptor(id, config, clis), {
+      id, name, kind: 'cli', capabilities: ['inspect', 'plan', 'exec', 'review', ...(supportsResume ? ['resume'] : [])],
+      sandbox, envAllowPrefixes, usageSource: 'stream-json', supportsResume, enabled: true, bin, resolvedBin: bin,
+      resolvedPath: bin, found: true, version: id + ' fixture 1.0', modelLabel: name, isCustom: false, timeoutSec: 900,
+    });
+  }
+  const custom = getAdapterDescriptor('mytool', config, clis);
+  assert.deepEqual([custom.isCustom, custom.kind, custom.resolvedBin, custom.capabilities, custom.supportsResume],
+    [true, 'cli', mockCustom, ['inspect', 'plan', 'exec'], false]);
+  const directory = path.join(TMP_DIR, 'directory-on-path');
+  fs.mkdirSync(path.join(directory, path.basename(mockClaude)), { recursive: true });
+  assert.equal(probeBinary(directory).found, false);
+  assert.equal(probeBinary(path.basename(mockClaude), [directory, MOCK_BIN_DIR].join(path.delimiter)).resolvedPath, mockClaude);
+
+  withTestEnv({ AI_HUB_CLAUDE_BIN: '/env/claude', AI_HUB_GEMINI_BIN: '/env/gemini' }, () => {
+    const active = loadConfig(dataDir);
+    assert.deepEqual([active.claude.bin, active.gemini.bin], ['/env/claude', '/env/gemini']);
+    saveConfig(dataDir, active);
+  });
+  assert.deepEqual([loadConfig(dataDir).claude.bin, loadConfig(dataDir).gemini.bin], [mockClaude, mockGemini]);
+  const before = fs.readFileSync(path.join(dataDir, 'config.json'), 'utf8');
+  for (const id of ['x', 'BadID', 'ab\n', 'has space', 'antigravity', 'codex', 'dsh', 'claude', 'gemini', 'all']) {
+    assert.throws(() => validateCustomAdapters([{ ...customAdapter, id }]), /customAdapters\[0\]\.id/);
+  }
+  assert.throws(() => validateCustomAdapters([customAdapter, customAdapter]), /duplicated/);
+  assert.throws(() => validateCustomAdapters(Array(13).fill(customAdapter)), /at most 12/);
+  for (const [field, value] of [
+    ['bin', ''], ['bin', 'two bins'], ['bin', 'bad\0bin'], ['bin', 'bad\x7fbin'],
+    ['readOnlyArgs', ['bad\x1farg']], ['execArgs', ['bad\0arg']], ['execArgs', Array(33).fill('arg')],
+    ['execArgs', [1]], ['capabilities', ['resume']], ['timeoutSec', 0], ['enabled', 'false'],
+  ]) {
+    assert.throws(() => saveConfig(dataDir, { customAdapters: [{ ...customAdapter, [field]: value }] }), new RegExp(field));
+  }
+  for (const prefix of ['LD_', 'DYLD_', 'NODE_', 'PATH_', 'HOME_', 'SHELL_', 'SSH_', 'AWS_', 'GITHUB_', 'GH_',
+    'NPM_', 'PYTHON_', 'PIP_', 'GIT_', 'NODE_FOO_', 'no_', 'A_', 'MISSING_UNDERSCORE']) {
+    assert.throws(() => validateCustomAdapters([{ ...customAdapter, envAllowPrefixes: [prefix] }]), /envAllowPrefixes/);
+  }
+  assert.throws(() => saveConfig(dataDir, { customAdapters: null }), /customAdapters/);
+  assert.throws(() => saveConfig(dataDir, { claude: [] }), /claude/);
+  assert.throws(() => saveConfig(dataDir, { gemini: { enabled: 'false' } }), /gemini.enabled/);
+  for (const [id, flags] of [
+    ['claude', ['--dangerously-skip-permissions', '--mcp-config', '--strict-mcp-config', '--settings', '--system-prompt',
+      '--append-system-prompt', '--allowedTools', '--disallowedTools', '--tools', '-p', '--print', '--permission-mode',
+      '--output-format', '--resume', '--session-id', '--allowed-tools', '-vp']],
+    ['gemini', ['-p', '--prompt', '--output-format', '--extensions', '--include-directories', '--policy', '--yolo',
+      '--approval-mode', '--approvalMode', '--outputFormat', '--resume', '-y', '-o', '-e', '-r']],
+  ]) {
+    for (const flag of flags) {
+      assert.throws(() => validateExtraArgs(id, [flag]), /extraArgs/);
+      assert.throws(() => validateExtraArgs(id, [flag + '=override']), /extraArgs/);
+    }
+    assert.deepEqual(validateExtraArgs(id, ['--model', 'fixture']), ['--model', 'fixture']);
+    assert.throws(() => saveConfig(dataDir, { [id]: { extraArgs: [flags[0]] } }), /extraArgs/);
+  }
+  assert.equal(fs.readFileSync(path.join(dataDir, 'config.json'), 'utf8'), before);
+  const blockedEnv = ['LD_PRELOAD', 'LD_LIBRARY_PATH', 'DYLD_INSERT_LIBRARIES', 'NODE_OPTIONS',
+    'NODE_EXTRA_CA_CERTS', 'BASH_ENV', 'ENV'];
+  withTestEnv({
+    ANTHROPIC_API_KEY: 'claude-fixture', CLAUDE_TEST_LABEL: 'claude-extra', GEMINI_API_KEY: 'gemini-fixture',
+    GOOGLE_CLOUD_PROJECT: 'gemini-extra', MYTOOL_TEST_LABEL: 'custom-fixture',
+    ...Object.fromEntries(blockedEnv.map((key) => [key, 'blocked'])),
+  }, () => {
+    const claude = buildSafeChildEnv('claude', ['MYTOOL_', 'LD_', 'NODE_', 'DYLD_']);
+    const gemini = buildSafeChildEnv('gemini');
+    const mytool = buildSafeChildEnv(custom);
+    assert.deepEqual([claude.ANTHROPIC_API_KEY, claude.CLAUDE_TEST_LABEL, claude.MYTOOL_TEST_LABEL],
+      ['claude-fixture', 'claude-extra', 'custom-fixture']);
+    assert.deepEqual([gemini.GEMINI_API_KEY, gemini.GOOGLE_CLOUD_PROJECT], ['gemini-fixture', 'gemini-extra']);
+    assert.equal(mytool.MYTOOL_TEST_LABEL, 'custom-fixture');
+    assert.equal(mytool.ANTHROPIC_API_KEY, undefined);
+    assert.equal(gemini.MYTOOL_TEST_LABEL, undefined);
+    for (const env of [claude, gemini, mytool]) for (const key of blockedEnv) assert.equal(env[key], undefined, key);
+  });
+  for (const id of ['', '-option', 'space here', 'bad/path', 'x'.repeat(129), null]) assert.equal(isValidSessionId(id), false);
+  assert.equal(isValidSessionId('demo_ses_ABC.123-4'), true);
+  console.log('✓ Pluggable adapter descriptors, safe registration, binary probes, atomic config and CLI security');
+}
+
+async function checkPluggableAdapterLifecycle() {
+  const [{ HubDatabase }, { createDispatcher }, { killRun, runAdapterCli }, { DEFAULT_CONFIG }] =
+    await Promise.all(['db', 'dispatch', 'runners', 'config'].map(fromBuild));
+  const db = new HubDatabase(path.join(TMP_DIR, 'adapter-lifecycle'));
+  const config = { ...DEFAULT_CONFIG, claude: { ...DEFAULT_CONFIG.claude, bin: mockClaude },
+    gemini: { ...DEFAULT_CONFIG.gemini, bin: mockGemini }, customAdapters: [
+      { ...customAdapter, capabilities: ['inspect', 'plan', 'exec', 'review'], execArgs: ['--write-only'] },
+      { ...customAdapter, id: 'writetool', capabilities: ['inspect', 'plan', 'exec', 'review'],
+        readOnlyArgs: [], execArgs: ['--write-only'] },
+    ], extraPaths: [MOCK_BIN_DIR] };
+  const dispatch = createDispatcher({ db, getConfig: () => config });
+  const start = (adapter_id, prompt, options = {}) => dispatch('adapter_run', { adapter_id, prompt, workdir: TMP_DIR, ...options });
+  try {
+    assert.deepEqual(db.getDashboardState().agents.map(({ id }) => id).sort(), ['antigravity', 'codex', 'dsh']);
+    const ended = [];
+    db.on('run_finished', ({ id }) => ended.push(id));
+    const hold = 'HOLD_ADAPTER_TEST';
+    const plan = start('claude', hold);
+    const write = start('claude', hold, { mode: 'exec' });
+    assert.throws(() => start('claude', hold), /并发任务已达上限/);
+    assert.throws(() => start('gemini', hold, { mode: 'exec' }), /已有 Claude Code 写任务/);
+    for (const flag of ['use_worktree', 'useWorktree']) {
+      assert.throws(() => start('gemini', hold, { mode: 'exec', [flag]: true }),
+        (err) => err.status === 409 && /已有 Claude Code 写任务/.test(err.message));
+    }
+    for (const task of [plan, write]) assert.equal(killRun(db, task.run.id).liveProcess, true);
+    assert.deepEqual((await Promise.all([plan.promise, write.promise])).map(({ status }) => status),
+      ['cancelled', 'cancelled']);
+    const timed = await start('gemini', hold, { mode: 'exec', timeout_sec: 0.05 }).promise;
+    assert.equal(timed.status, 'timeout');
+    assert.equal((await start('gemini', 'PLAIN_GEMINI', { mode: 'exec' }).promise).output_text,
+      '## Gemini text\n\nFallback output');
+    const flagPrompt = await start('claude', '--dangerously-skip-permissions').promise;
+    assert.deepEqual(JSON.parse(flagPrompt.output_text.split('\n\n')[1]).args.slice(-3),
+      ['plan', '--', '--dangerously-skip-permissions']);
+    assert.equal((await start('gemini', '--yolo PLAIN_GEMINI').promise).output_text, '## Gemini text\n\nFallback output');
+    const failed = await start('gemini', 'GEMINI_ERROR').promise;
+    assert.deepEqual([failed.status, failed.error_text], ['failed', 'Gemini error from stream']);
+    assert.equal(ended.length, new Set(ended).size);
+
+    const file = path.join(TMP_DIR, 'missing-adapter-executable');
+    const readOnlyError = /Custom adapter has no readOnlyArgs configured for read-only mode/;
+    const beforeReadOnly = db.getDashboardState().metrics.totalRuns;
+    for (const mode of ['inspect', 'plan', 'review']) {
+      assert.throws(() => start('writetool', 'Inspect', { mode }),
+        (err) => err.status === 400 && readOnlyError.test(err.message));
+    }
+    await assert.rejects(runAdapterCli(db, config, { found: true, resolvedBin: mockCustom }, {
+      adapterId: 'writetool', mode: 'plan', prompt: 'Inspect', workdir: TMP_DIR,
+      onRunCreated: () => assert.fail('Read-only argument validation must precede run creation'),
+    }), readOnlyError);
+    assert.equal(db.getDashboardState().metrics.totalRuns, beforeReadOnly);
+    for (const mode of ['inspect', 'plan', 'review']) {
+      const inspected = await start('mytool', 'Inspect', { mode }).promise;
+      assert.deepEqual(JSON.parse(inspected.output_text.split('\n')[1]).args, ['inspect', 'Inspect', '--last']);
+    }
+    const executed = await start('writetool', 'Write', { mode: 'exec' }).promise;
+    assert.deepEqual(JSON.parse(executed.output_text.split('\n')[1]).args, ['--write-only', 'Write']);
+    const demo = { ...config, demoMode: true };
+    for (const id of ['claude', 'gemini', 'mytool']) {
+      const run = await runAdapterCli(db, demo, { found: false, resolvedBin: file }, {
+        adapterId: id, prompt: 'Demo prompt', workdir: TMP_DIR,
+      });
+      assert.deepEqual([run.status, run.execution_kind, run.usage_state, run.tokens_in, run.tokens_out],
+        ['succeeded', 'demo', 'reported', 480, 160]);
+      assert.match(run.output_text, /^## .* demo report/);
+      assert.match(run.thread_id, id === 'claude' ? /^demo_ses_/ : /^$/);
+    }
+    const spawnedError = await runAdapterCli(db, config, { found: true, resolvedBin: file }, {
+      adapterId: 'claude', prompt: 'Missing executable after probe', workdir: TMP_DIR,
+    });
+    assert.equal(spawnedError.status, 'failed');
+    assert.match(spawnedError.error_text, /ENOENT/);
+    assert.equal(ended.filter((id) => id === spawnedError.id).length, 1);
+
+    const seen = [];
+    const finished = [];
+    const credential = 'custom-fixture-credential';
+    const custom = await withTestEnv({ MYTOOL_TEST_LABEL: 'custom forwarded', MYTOOL_SECRET: credential }, () =>
+      runAdapterCli(db, config, { found: true, resolvedBin: mockCustom }, {
+        adapterId: 'mytool', mode: 'exec', prompt: 'PEM_ADAPTER_TEST', workdir: TMP_DIR,
+        onOutput: (line) => seen.push(line), onFinished: (run) => finished.push(run.id),
+      }));
+    assert.match(custom.output_text, /custom forwarded/);
+    assert.match(custom.output_text, /\[REDACTED\]/);
+    assert.deepEqual(finished, [custom.id]);
+    const persisted = JSON.stringify({ seen, detail: db.getRunDetail(custom.id) });
+    assert.ok(!persisted.includes(credential));
+    assert.ok(!persisted.includes('test-adapter-private-material'));
+    const sixCharSecret = await withTestEnv({ MYTOOL_SECRET: 'report' }, () =>
+      runAdapterCli(db, config, { found: true, resolvedBin: mockCustom }, {
+        adapterId: 'mytool', prompt: 'Preserve normal output', workdir: TMP_DIR,
+      }));
+    // Use a five-character value that appears in the normal report heading.
+    const shortValue = await withTestEnv({ MYTOOL_SECRET: 'ustom' }, () =>
+      runAdapterCli(db, config, { found: true, resolvedBin: mockCustom }, {
+        adapterId: 'mytool', prompt: 'Preserve normal output', workdir: TMP_DIR,
+      }));
+    assert.match(sixCharSecret.output_text, /^## Custom \[REDACTED\]/);
+    assert.match(shortValue.output_text, /^## Custom report/);
+    const controller = new AbortController();
+    const aborted = await runAdapterCli(db, config, { found: true, resolvedBin: mockClaude }, {
+      adapterId: 'claude', prompt: hold, workdir: TMP_DIR, signal: controller.signal,
+      onRunCreated: () => controller.abort(),
+    });
+    assert.equal(aborted.status, 'cancelled');
+    const usage = db.getUsageReport({ window: 'all' });
+    assert.equal(usage.totals.delegated_runs, usage.totals.total_runs);
+  } finally {
+    db.close();
+  }
+  console.log('✓ Generic runner cancellation, timeout, concurrency, shared write locks, demo and redaction');
 }
 
 function checkAtomicDeploy() {
@@ -1656,7 +2239,7 @@ function checkReleaseGate() {
   const runCheck = (root) => spawnSync(process.execPath, [path.join(root, 'scripts', 'release-check.mjs')], { encoding: 'utf8' });
   const result = runCheck(REPO_ROOT);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Release checks passed for v3\.0\.0-beta\.1/);
+  assert.match(result.stdout, /Release checks passed for v3\.0\.0/);
 
   const fixture = path.join(TMP_DIR, 'release-fixture');
   fs.mkdirSync(fixture);
@@ -1664,6 +2247,7 @@ function checkReleaseGate() {
     fs.cpSync(path.join(REPO_ROOT, name), path.join(fixture, name), { recursive: true });
   }
   fs.cpSync(path.join(PLUGIN_ROOT, 'dist'), path.join(fixture, 'build-plugin', 'dist'), { recursive: true });
+  fs.cpSync(path.join(PLUGIN_ROOT, 'plugin.json'), path.join(fixture, 'build-plugin', 'plugin.json'));
   fs.cpSync(path.join(REPO_ROOT, 'dist'), path.join(fixture, 'dist'), { recursive: true });
   fs.rmSync(path.join(fixture, 'build-plugin', 'dist', 'adapters.mjs'));
   fs.rmSync(path.join(fixture, 'build-plugin', 'dist', 'ipc.mjs'));
@@ -1693,10 +2277,12 @@ async function runModuleGuards() {
     await Promise.all(['db', 'config', 'runners', 'security', 'version', 'usage-collectors', 'adapters'].map(fromBuild));
   const { DEFAULT_CONFIG, loadConfig, saveConfig, probeAllClis } = configModule;
   await fromBuild('dispatch');
-  assert.equal(APP_VERSION, '3.0.0-beta.1');
+  assert.equal(APP_VERSION, '3.0.0');
   assert.equal(JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'))).version, APP_VERSION);
   console.log(`✓ Staged plugin v${APP_VERSION} and dispatch module loaded from ${PLUGIN_ROOT}`);
   checkPlatformConfig(configModule);
+  await checkPluggableAdapterConfig();
+  await checkPluggableAdapterLifecycle();
   checkDatabasePersonas(HubDatabase, adapters.PERSONA_PRESETS);
   checkAtomicDeploy();
   checkReleaseGate();
@@ -1738,6 +2324,8 @@ async function runModuleGuards() {
   await checkDbMigration(HubDatabase);
   checkContractMigrationAndRevisions(HubDatabase, ConflictError);
   checkV3Database(HubDatabase, ConflictError);
+  checkAdapterSessionMigration(HubDatabase);
+  await checkIpcAdapterProtocol();
   await checkCliInitAndSocketPaths();
   await checkConcurrentDbOpen();
 
@@ -2195,6 +2783,67 @@ async function checkIpcWaitWithoutHttp() {
   }
 }
 
+async function checkMcpAdapterDispatch(call) {
+  const tool = (name, args) => call('tools/call', { name, arguments: args });
+  const valid = await tool('app_update_config', {
+    claude: { bin: mockClaude, extraArgs: ['--model', 'server-model'] }, gemini: { bin: mockGemini },
+    customAdapters: [{ ...customAdapter, readOnlyArgs: ['plain-argv'] }], extraPaths: [MOCK_BIN_DIR],
+  });
+  assert.equal(valid.isError, undefined);
+  assert.equal(valid.structuredContent.config.customAdapters[0].id, 'mytool');
+  const before = valid.structuredContent.metrics.totalRuns;
+  for (const [patch, message] of [
+    [{ claude: { extraArgs: ['--print'] } }, /claude.extraArgs/],
+    [{ gemini: { extraArgs: ['--policy=rules'] } }, /gemini.extraArgs/],
+    [{ customAdapters: [{ ...customAdapter, id: 'all' }] }, /customAdapters\[0\]\.id/],
+  ]) {
+    const result = await tool('app_update_config', patch);
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, message);
+  }
+  for (const [args, message] of [
+    [{ adapter_id: 'missing' }, /adapter_id/], [{ adapter_id: 'antigravity' }, /adapter_id/],
+    [{ adapter_id: 'claude', mode: 'unknown' }, /mode/],
+    [{ adapter_id: 'claude', resume_session_id: '--resume' }, /resume_session_id/],
+    [{ adapter_id: 'gemini', resume_session_id: 'some-id' }, /resume_session_id/],
+    [{ adapter_id: 'claude', workdir: mockClaude }, /工作目录/],
+    [{ adapter_id: 'claude', timeout_sec: -1 }, /timeout_sec/],
+  ]) {
+    const result = await tool('adapter_dispatch', { prompt: 'Reject before a run is created', ...args });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, message);
+  }
+  assert.equal((await tool('app_get_dashboard_state', {})).structuredContent.metrics.totalRuns, before);
+  const claude = await tool('adapter_dispatch', {
+    adapter_id: 'claude', mode: 'plan', prompt: 'ASSISTANT_ONLY', resume_session_id: 'claude-native-123', workdir: TMP_DIR,
+  });
+  assert.equal(claude.isError, false);
+  assert.deepEqual([claude.structuredContent.run.thread_id, claude.structuredContent.run.tokens_in,
+    claude.structuredContent.run.tokens_out, claude.content[0].text], ['claude-native-123', 4, 1, 'Claude assistant text']);
+  const configuredArgsOnly = await tool('adapter_dispatch', {
+    adapter_id: 'claude', prompt: 'Check argv', workdir: TMP_DIR, extraArgs: ['--model', 'caller-model'],
+  });
+  assert.equal(configuredArgsOnly.isError, false);
+  assert.deepEqual(JSON.parse(configuredArgsOnly.content[0].text.split('\n\n')[1]).args,
+    ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'plan', '--model', 'server-model', 'Check argv']);
+  const custom = await tool('adapter_dispatch', { adapter_id: 'mytool', prompt: 'Append this prompt', workdir: TMP_DIR });
+  assert.equal(custom.isError, false);
+  assert.deepEqual(JSON.parse(custom.content[0].text.split('\n')[1]).args, ['plain-argv', 'Append this prompt']);
+  const gemini = await tool('adapter_dispatch', {
+    adapter_id: 'gemini', mode: 'inspect', prompt: 'PLAIN_GEMINI', workdir: TMP_DIR, async: true,
+  });
+  assert.equal(gemini.structuredContent.async, true);
+  const runId = gemini.structuredContent.run.id;
+  assert.ok(gemini.structuredContent.wait_cmd.includes(runId));
+  const detail = await eventually(async () => {
+    const { structuredContent } = await tool('app_get_run_logs', { run_id: runId });
+    if (structuredContent.run.status !== 'running') return structuredContent;
+  });
+  assert.deepEqual([detail.run.status, detail.run.output_text, detail.run.usage_state],
+    ['succeeded', '## Gemini text\n\nFallback output', 'unknown']);
+  console.log('✓ MCP adapter_dispatch sync and async execution, configuration and pre-run rejection');
+}
+
 async function runTests() {
   const blocker = http.createServer((_req, res) => res.writeHead(503).end());
   let child;
@@ -2217,7 +2866,7 @@ async function runTests() {
     // 1. Handshake
     const init = await call('initialize', { protocolVersion: '2025-03-26', clientInfo: { name: 'verify', version: '1.0' } });
     assert.equal(init.serverInfo.name, 'ai-hub');
-    assert.equal(init.serverInfo.version, '3.0.0-beta.1');
+    assert.equal(init.serverInfo.version, '3.0.0');
     assert.equal(init.protocolVersion, '2025-03-26');
     for (const protocolVersion of ['2024-11-05', '2025-06-18', '2025-11-25', '2099-01-01', undefined]) {
       const response = await call('initialize', { protocolVersion });
@@ -2227,7 +2876,10 @@ async function runTests() {
 
     // 2. Tools list & MCP App metadata check
     const { tools } = await call('tools/list');
-    assert.equal(tools.length, 18);
+    assert.equal(tools.filter(({ name }) => name !== 'adapter_dispatch').length, 18);
+    assert.equal(tools.length, 19);
+    assert.deepEqual(tools.find(({ name }) => name === 'adapter_dispatch').inputSchema.properties.mode.enum,
+      ['inspect', 'plan', 'exec', 'review']);
     const openTool = tools.find((t) => t.name === 'open_ai_hub');
     assert.ok(openTool, 'open_ai_hub tool must exist');
     assert.equal(openTool._meta.ui.resourceUri, 'ui://ai-hub/dashboard.html');
@@ -2256,11 +2908,12 @@ async function runTests() {
     const resRead = await call('resources/read', { uri: 'ui://ai-hub/dashboard.html' });
     const html = resRead.contents[0].text;
     assert.ok(html.includes('<!DOCTYPE html>'), 'Valid HTML');
-    assert.ok(html.includes('toggle-aux-pane'), 'Includes file deep-link handler');
-    assert.ok(html.includes('三家协作实时拓扑'), 'Includes live topology UI');
-    assert.ok(html.includes('真实用量与省额度看板'), 'Includes real usage & delegation analytics UI');
+    assert.ok(html.includes('<div id="root">'), 'Single-file React MCP App root');
+    assert.ok(html.includes('app_get_dashboard_state'), 'Includes MCP App bridge state RPC');
+    assert.ok(html.includes('多 Agent 协同拓扑'), 'Includes live topology UI');
+    assert.ok(html.includes('Token 用量与外援分担'), 'Includes real usage & delegation analytics UI');
     assert.ok(html.includes('回补历史用量'), 'Includes historical usage backfill UI');
-    assert.ok(html.includes('X-AI-Hub-Token'), 'Includes browser auth header');
+    assert.ok(html.includes('X-AI-Hub-CSRF'), 'Includes browser CSRF auth header');
     assert.ok(html.length < 10 * 1024 * 1024, 'Under 10 MiB limit');
 
     // 4. Sync Antigravity status (creates live run, updates log, then finishes cleanly on idle) & create shared contract
@@ -2317,7 +2970,7 @@ async function runTests() {
     assert.ok(initSnap.structuredContent.config.codex.execTimeoutSec >= 1200, 'Default Codex exec timeout must be >= 1200s');
     const { agents, personaPresets, adapters } = initSnap.structuredContent;
     assert.deepEqual(agentNamesAndRoles(agents), presetNamesAndRoles(personaPresets.default));
-    assert.deepEqual(adapters.map(({ id }) => id), ['antigravity', 'codex', 'dsh']);
+    assert.deepEqual(adapters.map(({ id }) => id), ['antigravity', 'codex', 'dsh', 'claude', 'gemini']);
 
     const cfgRes = await call('tools/call', {
       name: 'app_update_config',
@@ -2494,7 +3147,7 @@ async function runTests() {
       const healthRes = await get('/health', {});
       assert.equal(healthRes.status, 200);
       assert.equal(healthRes.headers.get('access-control-allow-origin'), null);
-      assert.deepEqual(await healthRes.json(), { ok: true, service: 'ai-hub', version: '3.0.0-beta.1' });
+      assert.deepEqual(await healthRes.json(), { ok: true, service: 'ai-hub', version: '3.0.0' });
       const stateRes = await get('/api/state');
       const stateJson = await stateRes.json();
       assert.equal(stateJson.metrics.totalRuns, 7);
@@ -2768,6 +3421,7 @@ async function runTests() {
       [explicitRun.id, 'succeeded', 'reported', 0, 0]);
     console.log('✓ MCP Antigravity transcript collection, explicit zero precedence and token validation');
 
+    await checkMcpAdapterDispatch(call);
     console.log(SKIP_HTTP_CHECK
       ? '✅ AI Hub module, MCP and simulated HTTP checks passed (live HTTP skipped).'
       : '✅ All AI Hub end-to-end verification checks passed!');

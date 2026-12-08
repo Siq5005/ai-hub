@@ -9,31 +9,50 @@ import { HubDatabase, SessionInputError, TERMINAL_JOB_STATES, USAGE_WINDOWS } fr
 import { createDispatcher, DispatchError } from './dispatch.mjs';
 import { startHttpServer } from './http-server.mjs';
 import { canonicalizeDataDir, PROTOCOL_VERSION, SOCKET_UNAVAILABLE_EXIT, startIpcServer } from './ipc.mjs';
-import { isCodexThreadId, killRun } from './runners.mjs';
+import { killRun } from './runners.mjs';
+import { isValidSessionId } from './security.mjs';
 
 const TURN_MODES = ['chat', 'inspect', 'plan', 'exec', 'review', 'blind_plan', 'blind_review'];
-const TARGETS = ['codex', 'dsh'];
+const DEFAULT_BLIND_TARGETS = ['codex', 'dsh'];
 
-function turnOptions(input, conversation) {
+function turnOptions(input, conversation, cliTargets) {
   const { mode = 'chat', targets, resume = true, use_worktree = false, high_risk = false } = input;
   if (!TURN_MODES.includes(mode)) throw new SessionInputError('Invalid turn mode');
+  const blind = mode.startsWith('blind_');
   for (const [key, value] of Object.entries({ resume, use_worktree, high_risk })) {
     if (typeof value !== 'boolean') throw new SessionInputError(key + ' must be a boolean');
   }
-  if (targets !== undefined && (!Array.isArray(targets) || !targets.length ||
-      targets.some((target) => !TARGETS.includes(target)) || new Set(targets).size !== targets.length)) {
-    throw new SessionInputError('targets must contain distinct codex or dsh entries');
+  if (targets !== undefined) {
+    if (blind && Array.isArray(targets) && targets.length < 2) {
+      throw new SessionInputError('Double-blind mode requires at least 2 distinct CLI adapter targets');
+    }
+    if (!Array.isArray(targets) || !targets.length || targets.some((target) => !cliTargets.has(target)) ||
+        new Set(targets).size !== targets.length) {
+      throw new SessionInputError('targets must contain distinct enabled CLI adapter IDs');
+    }
   }
-  const mentions = new Set([...input.prompt.matchAll(/(?<![\w@])@(codex|dsh|all)(?![\w-])/gi)]
+  const mentions = new Set([...input.prompt.matchAll(/(?<![\w@-])@([a-z][a-z0-9_-]*)(?![\w-])/gi)]
     .map((match) => match[1].toLowerCase()));
-  const inferred = TARGETS.filter((target) => mentions.has(target) || mentions.has('all'));
-  const lead = TARGETS.includes(conversation.lead_adapter_id) ? conversation.lead_adapter_id : 'codex';
-  return { mode, targets: targets ?? (inferred.length ? inferred : mode.startsWith('blind_') ? TARGETS : [lead]),
-    explicitTargets: targets !== undefined, resume, use_worktree, high_risk };
+  const inferred = [...cliTargets.keys()].filter((target) => mentions.has(target) || mentions.has('all'));
+  const lead = cliTargets.has(conversation.lead_adapter_id) ? conversation.lead_adapter_id : 'codex';
+  const selected = targets ?? (blind
+    ? (inferred.length >= 2 ? inferred : DEFAULT_BLIND_TARGETS)
+    : (inferred.length ? inferred : [lead]));
+  const adapterMode = blind ? mode.slice('blind_'.length) : mode === 'chat' ? 'plan' : mode;
+  for (const target of selected) {
+    if (jobAction(target, mode) === 'adapter_run' && !cliTargets.get(target).capabilities.includes(adapterMode)) {
+      throw new SessionInputError(`Adapter ${target} does not support mode ${adapterMode}`);
+    }
+  }
+  return {
+    options: { mode, targets: selected, explicitTargets: targets !== undefined, resume, use_worktree, high_risk },
+    adapterMode, blind,
+  };
 }
 
 function jobAction(target, mode) {
   if (target === 'dsh') return 'dsh_inspect';
+  if (target !== 'codex') return 'adapter_run';
   if (mode === 'review' || mode === 'blind_review') return 'codex_review';
   if (['inspect', 'plan', 'blind_plan'].includes(mode)) return 'codex_plan';
   return 'codex_exec';
@@ -129,7 +148,7 @@ export async function startCore({ dataDir, httpPort, useSocket = true }) {
     const binding = jobsByRun.get(run.id);
     if (binding) {
       reportUsage(binding, run);
-      const session = isCodexThreadId(run.thread_id) ? binding.session : undefined;
+      const session = isValidSessionId(run.thread_id) ? binding.session : undefined;
       db.finishAgentJob(binding.job.id, { run, session });
       jobsByRun.delete(run.id);
     }
@@ -147,9 +166,10 @@ export async function startCore({ dataDir, httpPort, useSocket = true }) {
     const workspace = db.getWorkspace(conversation.workspace_id);
     if (!workspace) throw new SessionInputError('Workspace not found', 404);
     const { profile_key } = JSON.parse(conversation.lead_config_json);
-    const options = turnOptions(input, conversation);
+    const cliTargets = new Map(getAdapterDescriptors(config)
+      .filter(({ kind, enabled }) => kind === 'cli' && enabled !== false).map((adapter) => [adapter.id, adapter]));
+    const { options, adapterMode, blind } = turnOptions(input, conversation, cliTargets);
     const { mode } = options;
-    const blind = mode.startsWith('blind_');
     const jobs = options.targets.map((target) => ({
       agent_id: target, adapter_id: target, action: jobAction(target, mode),
       role: blind ? 'blind' : target === conversation.lead_adapter_id ? 'lead' : 'worker',
@@ -157,16 +177,18 @@ export async function startCore({ dataDir, httpPort, useSocket = true }) {
     const result = db.submitTurn(input, { jobs, options });
     if (result.duplicate) return result;
     result.jobs = result.jobs.map((job) => {
-      const session = job.adapter_id === 'codex' && !blind ? {
+      const session = cliTargets.get(job.adapter_id)?.supportsResume && !blind ? {
         conversation_id: conversation.id, workspace_id: conversation.workspace_id, agent_slot: job.role,
         adapter_id: job.adapter_id, profile_key: typeof profile_key === 'string' ? profile_key : '',
-        permission_level: job.action === 'codex_exec' ? 'workspace-write' : 'read-only',
+        permission_level: job.action === 'codex_exec' || (job.action === 'adapter_run' && adapterMode === 'exec')
+          ? 'workspace-write' : 'read-only',
       } : undefined;
       try {
         const existing = session && options.resume ? db.getAdapterSession(session) : null;
-        const resumeId = existing?.status === 'active' && isCodexThreadId(existing.native_session_id)
+        const resumeId = existing?.status === 'active' && isValidSessionId(existing.native_session_id)
           ? existing.native_session_id : undefined;
         const task = dispatch(job.action, {
+          adapter_id: job.adapter_id, mode: adapterMode,
           prompt: input.prompt, workdir: workspace.root_path, blind_mode: blind, high_risk: options.high_risk,
           use_worktree: options.use_worktree, check_type: mode === 'review' || mode === 'blind_review' ? 'review' : 'scout',
           resume_session_id: resumeId,

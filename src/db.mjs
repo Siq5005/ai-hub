@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
-import { PERSONA_PRESETS } from './adapters.mjs';
+import { getAdapterDescriptors, PERSONA_PRESETS } from './adapters.mjs';
 import { DEFAULT_CONFIG } from './config.mjs';
 import { redactSecrets } from './security.mjs';
 import { collectAntigravityUsage, collectDshSessionUsage } from './usage-collectors.mjs';
@@ -279,6 +279,7 @@ export class HubDatabase extends EventEmitter {
 
     if (version < 2) this.#migrateContractRevisions();
     if (version < 3) this.#migrateConversations();
+    if (version < 4) this.#migrateAdapterSessionOrdering();
 
     if (!this.isPrimaryOwner) return;
     // Recover any stale running tasks from a previous crash
@@ -378,6 +379,21 @@ export class HubDatabase extends EventEmitter {
     `);
   }
 
+  #migrateAdapterSessionOrdering() {
+    const columns = this.db.prepare('PRAGMA table_info(adapter_sessions)').all();
+    if (!columns.some(({ name }) => name === 'last_turn_seq')) {
+      this.db.exec(`
+        ALTER TABLE adapter_sessions ADD COLUMN last_turn_seq INTEGER NOT NULL DEFAULT 0;
+        UPDATE adapter_sessions AS session SET last_turn_seq = coalesce((
+          SELECT max(turn.seq) FROM turns AS turn JOIN agent_jobs AS job ON job.turn_id = turn.id
+          WHERE turn.conversation_id = session.conversation_id AND job.adapter_id = session.adapter_id
+            AND job.run_id = session.last_run_id
+        ), 0);
+      `);
+    }
+    this.db.exec('PRAGMA user_version = 4');
+  }
+
   syncPersona(persona = 'default', { force = false } = {}) {
     if (typeof persona !== 'string' || !Object.hasOwn(PERSONA_PRESETS, persona)) {
       throw new RangeError('Unknown agent persona');
@@ -399,6 +415,21 @@ export class HubDatabase extends EventEmitter {
     stmt.run(config.antigravity.modelLabel, now, 'antigravity');
     stmt.run(config.codex.modelLabel, now, 'codex');
     stmt.run(config.dsh.modelLabel, now, 'dsh');
+    for (const adapter of getAdapterDescriptors(config)) {
+      if (adapter.isCustom || adapter.id === 'claude' || adapter.id === 'gemini') {
+        stmt.run(redactSecrets(adapter.modelLabel), now, adapter.id);
+      }
+    }
+  }
+
+  upsertCliAgent({ id, name, modelLabel }) {
+    this.db.prepare(`
+      INSERT INTO agents (id, name, role, model_label, updated_at)
+      VALUES (?, ?, 'CLI Adapter', ?, ?)
+      ON CONFLICT(id) DO UPDATE SET name = excluded.name, model_label = excluded.model_label,
+        updated_at = excluded.updated_at
+      WHERE agents.name != excluded.name OR agents.model_label != excluded.model_label
+    `).run(id, redactSecrets(name), redactSecrets(modelLabel), Date.now());
   }
 
   updateAgentStatus(agentId, { status, currentTask, currentRunId, modelLabel, notes } = {}) {
@@ -569,6 +600,7 @@ export class HubDatabase extends EventEmitter {
       INSERT INTO run_logs (run_id, ts, stream, line) VALUES (?, ?, ?, ?)
     `).run(runId, now, stream, safeLine);
     this.emit('run_log', { id: Number(lastInsertRowid), runId, ts: now, stream, line: safeLine });
+    return safeLine;
   }
 
   updateRunTokens(runId, tokensIn, tokensOut) {
@@ -823,7 +855,7 @@ export class HubDatabase extends EventEmitter {
       }
       by_agent.push(row);
       totals.total_runs += row.runs;
-      if (row.agent_id === 'codex' || row.agent_id === 'dsh') totals.delegated_runs += row.runs;
+      if (row.agent_id !== 'antigravity') totals.delegated_runs += row.runs;
       for (const key of totalsFromGroups) totals[key] += row[key] ?? 0;
     }
     if (totals.total_runs) totals.delegation_ratio = totals.delegated_runs / totals.total_runs;
@@ -1116,7 +1148,7 @@ export class HubDatabase extends EventEmitter {
         finished_at: run?.finished_at ?? now });
       if (session && run?.thread_id) this.setAdapterSession({
         ...session, native_session_id: run.thread_id, last_run_id: run.id,
-      });
+      }, { turnSeq: this.getTurn(job.turn_id).seq });
       const tokens = { input: run?.tokens_in ?? 0, output: run?.tokens_out ?? 0 };
       const content = run?.output_text || job.summary;
       const events = [this.#jobEvent(job, 'job.state', { ...job, tokens, content })];
@@ -1205,7 +1237,7 @@ export class HubDatabase extends EventEmitter {
       .all(conversationId, afterSeq, limit);
   }
 
-  setAdapterSession(input) {
+  setAdapterSession(input, { turnSeq = null } = {}) {
     const {
       conversation_id, workspace_id, agent_slot, adapter_id, profile_key = '', permission_level = 'read-only',
       native_session_id, last_run_id = '', status = 'active',
@@ -1213,13 +1245,16 @@ export class HubDatabase extends EventEmitter {
       ['profile_key', 'permission_level', 'last_run_id', 'status']);
     return this.db.prepare(`
       INSERT INTO adapter_sessions (id, conversation_id, workspace_id, agent_slot, adapter_id, profile_key, permission_level,
-        native_session_id, last_run_id, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        native_session_id, last_run_id, status, updated_at, last_turn_seq)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, coalesce(?, 0))
       ON CONFLICT(conversation_id, workspace_id, agent_slot, adapter_id, profile_key, permission_level) DO UPDATE SET
         native_session_id = excluded.native_session_id, last_run_id = excluded.last_run_id,
-        status = excluded.status, updated_at = excluded.updated_at
+        status = excluded.status, updated_at = excluded.updated_at,
+        last_turn_seq = max(adapter_sessions.last_turn_seq, excluded.last_turn_seq)
+      WHERE ? IS NULL OR excluded.last_turn_seq > adapter_sessions.last_turn_seq
       RETURNING *
     `).get(`session_${crypto.randomUUID()}`, conversation_id, workspace_id, agent_slot, adapter_id, profile_key,
-      permission_level, native_session_id, last_run_id, status, Date.now());
+      permission_level, native_session_id, last_run_id, status, Date.now(), turnSeq, turnSeq);
   }
 
   getAdapterSession(input) {

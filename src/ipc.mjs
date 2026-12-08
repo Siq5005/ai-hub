@@ -8,7 +8,7 @@ import { EventEmitter } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 export const SOCKET_UNAVAILABLE_EXIT = 77;
 const FRAME_LIMIT = 16 * 1024 * 1024;
 const coreScript = fileURLToPath(new URL('./core-daemon.mjs', import.meta.url));

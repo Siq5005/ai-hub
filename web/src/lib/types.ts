@@ -118,16 +118,43 @@ export interface UsageReport {
 
 export interface AdapterDescriptor {
   id: string;
+  name?: string;
   kind: 'host' | 'cli';
   capabilities: string[];
   sandbox: string;
   envAllowPrefixes: string[];
-  usageSource: string;
+  usageSource: string | null;
+  supportsResume?: boolean;
+  enabled?: boolean;
+  isCustom?: boolean;
+  bin?: string;
+  resolvedBin?: string | null;
   found: boolean;
   version: string | null;
   resolvedPath: string | null;
-  modelLabel: string;
+  modelLabel: string | null;
   timeoutSec: number | null;
+}
+
+export interface CustomAdapterConfig {
+  id: string;
+  name: string;
+  bin: string;
+  modelLabel: string;
+  capabilities: string[];
+  readOnlyArgs: string[];
+  execArgs: string[];
+  envAllowPrefixes: string[];
+  timeoutSec: number;
+  enabled: boolean;
+}
+
+export interface CliAdapterConfig {
+  bin: string;
+  modelLabel: string;
+  extraArgs?: string[];
+  timeoutSec: number;
+  enabled?: boolean;
 }
 
 export interface PersonaEntry {
@@ -153,10 +180,13 @@ export interface HubConfig {
     extraArgs?: string[];
     timeoutSec: number;
   };
+  claude?: CliAdapterConfig;
+  gemini?: CliAdapterConfig;
+  customAdapters?: CustomAdapterConfig[];
   antigravity: {
     modelLabel: string;
   };
-  concurrency?: { codex: number; dsh: number };
+  concurrency?: Record<string, number>;
   httpPort?: number;
   enableHttpServer?: boolean;
   demoMode: boolean;

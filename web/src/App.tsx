@@ -1,8 +1,9 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Archive,
   ChevronRight,
+  ExternalLink,
   FileText,
   Folder,
   FolderPlus,
@@ -22,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, formatClock, formatDuration, setCsrfToken } from './lib/api';
+import { connectMcpApp, isEmbeddedMcpApp, onMcpInitialTab, onMcpSnapshot, onMcpTheme } from './lib/mcpBridge';
 import type {
   ConversationRecord,
   DashboardSnapshot,
@@ -86,6 +88,17 @@ export function App() {
   const [wsNameInput, setWsNameInput] = useState('');
   const [showSettings, setShowSettings] = useState(false);
   const [toast, setToast] = useState('');
+  const [mcpConnected, setMcpConnected] = useState(!isEmbeddedMcpApp);
+  const convReqSeqRef = useRef(0);
+
+  const selectWorkspace = useCallback((workspaceId: string | null) => {
+    setActiveWorkspaceId((prev) => {
+      if (prev === workspaceId) return prev;
+      setConversations([]);
+      setActiveConversationId(null);
+      return workspaceId;
+    });
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
@@ -104,6 +117,50 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (isEmbeddedMcpApp) {
+      let active = true;
+      const offSnap = onMcpSnapshot((snap) => {
+        if (active) {
+          setSnapshot(snap);
+          setMcpConnected(true);
+        }
+      });
+      const offTheme = onMcpTheme((t) => {
+        if (active) setTheme(t);
+      });
+      const offTab = onMcpInitialTab((tab) => {
+        if (!active) return;
+        if (tab === 'settings') setShowSettings(true);
+        else if (tab === 'runs' || tab === 'process') setRightTab('process');
+        else if (tab === 'contracts') setRightTab('contracts');
+        else setRightTab('analytics');
+      });
+      connectMcpApp()
+        .then((app) => {
+          if (!app) throw new Error('bridge unavailable');
+          if (active) setMcpConnected(true);
+          return api.getState();
+        })
+        .then((snap) => {
+          if (active) setSnapshot(snap);
+        })
+        .catch(() => {
+          if (active) setMcpConnected(false);
+        })
+        .finally(() => {
+          if (active) {
+            setAuthenticated(true);
+            setAuthReady(true);
+          }
+        });
+      return () => {
+        active = false;
+        offSnap();
+        offTheme();
+        offTab();
+      };
+    }
+
     const initAuth = async () => {
       try {
         const params = new URLSearchParams(window.location.search);
@@ -139,6 +196,12 @@ export function App() {
 
   const refreshHubState = useCallback(async () => {
     try {
+      if (isEmbeddedMcpApp) {
+        const snap = await api.getState();
+        setSnapshot(snap);
+        setMcpConnected(true);
+        return;
+      }
       const [snap, wsRes] = await Promise.all([api.getState(), api.listWorkspaces()]);
       setSnapshot(snap);
       setWorkspaces(wsRes.workspaces);
@@ -147,11 +210,12 @@ export function App() {
         return wsRes.workspaces[0]?.id ?? null;
       });
     } catch {
-      // ignore transient error
+      if (isEmbeddedMcpApp) setMcpConnected(false);
     }
   }, []);
 
   const refreshConversations = useCallback(async (workspaceId: string | null) => {
+    const reqId = ++convReqSeqRef.current;
     if (!workspaceId) {
       setConversations([]);
       setActiveConversationId(null);
@@ -159,6 +223,7 @@ export function App() {
     }
     try {
       const res = await api.listConversations(workspaceId);
+      if (reqId !== convReqSeqRef.current) return;
       setConversations(res.conversations);
       setActiveConversationId((prev) => {
         if (prev && res.conversations.some((c) => c.id === prev)) return prev;
@@ -171,6 +236,10 @@ export function App() {
 
   useEffect(() => {
     if (!authenticated || standaloneRunId) return;
+    if (isEmbeddedMcpApp) {
+      const timer = setInterval(refreshHubState, 4000);
+      return () => clearInterval(timer);
+    }
     refreshHubState();
 
     const es = new EventSource('/api/events');
@@ -186,7 +255,7 @@ export function App() {
   }, [authenticated, standaloneRunId, refreshHubState]);
 
   useEffect(() => {
-    if (!authenticated || standaloneRunId) return;
+    if (!authenticated || standaloneRunId || isEmbeddedMcpApp) return;
     refreshConversations(activeWorkspaceId);
   }, [authenticated, standaloneRunId, activeWorkspaceId, refreshConversations]);
 
@@ -198,24 +267,31 @@ export function App() {
   const agentDisplay = useCallback(
     (id: string) => {
       const agent = snapshot?.agents?.find((a) => a.id === id);
+      const adapter = snapshot?.adapters?.find((a) => a.id === id);
       const isNeon =
         snapshot?.config?.persona === 'neon-trio' ||
         snapshot?.agents?.find((a) => a.id === 'antigravity')?.name === '氖基米';
       const preset = snapshot?.personaPresets?.[isNeon ? 'neon-trio' : 'default'];
       const icon =
         preset?.[id]?.icon ||
-        (isNeon
-          ? id === 'antigravity'
-            ? '🐱'
-            : id === 'codex'
-              ? '🐉'
-              : '🐳'
-          : id === 'antigravity'
-            ? '◆'
-            : id === 'codex'
-              ? '▲'
-              : '●');
-      const name = agent?.name || preset?.[id]?.name || id;
+        (id === 'claude'
+          ? '✦'
+          : id === 'gemini'
+            ? '◈'
+            : adapter?.isCustom
+              ? '⚡'
+              : isNeon
+                ? id === 'antigravity'
+                  ? '🐱'
+                  : id === 'codex'
+                    ? '🐉'
+                    : '🐳'
+                : id === 'antigravity'
+                  ? '◆'
+                  : id === 'codex'
+                    ? '▲'
+                    : '●');
+      const name = agent?.name || adapter?.name || preset?.[id]?.name || id;
       return { icon, name };
     },
     [snapshot]
@@ -261,7 +337,7 @@ export function App() {
       setWsNameInput('');
       setShowAddWs(false);
       await refreshHubState();
-      setActiveWorkspaceId(res.workspace.id);
+      selectWorkspace(res.workspace.id);
       showToast(`已添加项目目录：${res.workspace.name}`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : '添加项目目录失败');
@@ -337,6 +413,180 @@ export function App() {
   }
 
   const activeRunCount = snapshot?.activeRuns?.length || 0;
+
+  if (isEmbeddedMcpApp) {
+    return (
+      <div className="flex h-screen w-screen flex-col gap-2.5 overflow-hidden p-2.5">
+        <header className="ui-pane flex h-12 shrink-0 items-center justify-between rounded-2xl px-3">
+          <div className="flex items-center gap-2.5">
+            <BrandMark />
+            <div className="flex items-baseline gap-2">
+              <span className="text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">AI Hub</span>
+              <span className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)]">
+                v3.0
+              </span>
+            </div>
+            <span
+              className="hidden items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium sm:inline-flex"
+              style={
+                activeRunCount > 0
+                  ? {
+                      background: 'var(--badge-run-bg)',
+                      borderColor: 'var(--badge-run-border)',
+                      color: 'var(--badge-run-fg)',
+                    }
+                  : {
+                      background: 'var(--bg-surface-2)',
+                      borderColor: 'var(--border-subtle)',
+                      color: 'var(--text-secondary)',
+                    }
+              }
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  !mcpConnected
+                    ? 'bg-amber-400'
+                    : activeRunCount > 0
+                      ? 'bg-sky-400 animate-live-dot'
+                      : 'bg-emerald-500'
+                }`}
+              />
+              {!mcpConnected ? '等待宿主连接...' : activeRunCount > 0 ? `${activeRunCount} 个任务执行中` : '在线 · MCP 协同'}
+            </span>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-0.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] p-0.5">
+              {[
+                { id: 'analytics', label: '拓扑用量', icon: Activity },
+                { id: 'process', label: '运行过程', icon: Terminal, badge: snapshot?.recentRuns?.length || undefined },
+                { id: 'contracts', label: '契约决策', icon: FileText, badge: snapshot?.contracts?.length || undefined },
+              ].map((item) => {
+                const Icon = item.icon;
+                const active = rightTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setRightTab(item.id as RightTab)}
+                    className={`ui-btn inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium ${
+                      active
+                        ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                        : 'text-[var(--text-secondary)]'
+                    }`}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              className="ui-btn ui-hover-surface rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 text-[var(--text-secondary)]"
+            >
+              {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowSettings(true)}
+              className="ui-btn ui-hover-surface inline-flex items-center gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)]"
+            >
+              <Settings className="h-3.5 w-3.5" />
+              设置
+            </button>
+            {snapshot?.httpUrl && (
+              <a
+                href={snapshot.httpUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="ui-btn ui-btn-primary inline-flex items-center gap-1 rounded-xl px-2.5 py-1.5 text-xs font-semibold"
+              >
+                <ExternalLink className="h-3.5 w-3.5" />
+                独立工作台
+              </a>
+            )}
+          </div>
+        </header>
+
+        {toast && (
+          <div className="ui-pane ui-toast fixed bottom-5 right-5 z-50 rounded-xl px-4 py-2.5 text-xs font-medium text-[var(--text-primary)]">
+            {toast}
+          </div>
+        )}
+
+        <div className="ui-pane min-h-0 flex-1 overflow-hidden rounded-2xl">
+          {rightTab === 'analytics' && snapshot && (
+            <AnalyticsPane
+              snapshot={snapshot}
+              agentDisplay={agentDisplay}
+              onRefresh={refreshHubState}
+              onToast={showToast}
+            />
+          )}
+          {rightTab === 'contracts' && (
+            <ContractsPane
+              contracts={snapshot?.contracts || []}
+              onRefresh={refreshHubState}
+              onToast={showToast}
+            />
+          )}
+          {rightTab === 'process' && (
+            <div className="flex h-full">
+              <div className="w-64 shrink-0 overflow-y-auto border-r border-[var(--border-subtle)] p-3 space-y-1.5">
+                <div className="text-xs font-semibold text-[var(--text-muted)] mb-2">近期任务</div>
+                {(snapshot?.recentRuns || []).slice(0, 20).map((r) => {
+                  const disp = agentDisplay(r.agent_id);
+                  const active = activeRunTab === r.id;
+                  return (
+                    <button
+                      key={r.id}
+                      type="button"
+                      onClick={() => setActiveRunTab(r.id)}
+                      className={`ui-btn flex w-full flex-col rounded-xl border p-2.5 text-left ${
+                        active
+                          ? 'border-[var(--accent-border)] bg-[var(--accent-soft)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]'
+                      }`}
+                    >
+                      <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                        {disp.icon} {r.title}
+                      </span>
+                      <span className="mt-1 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
+                        {r.status} · {formatDuration(r.duration_ms)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              <div className="min-w-0 flex-1">
+                {activeRunTab ? (
+                  <RunProcessView
+                    runId={activeRunTab}
+                    onAgentLabel={(id) => `${agentDisplay(id).icon} ${agentDisplay(id).name}`}
+                  />
+                ) : (
+                  <div className="flex h-full items-center justify-center text-xs text-[var(--text-muted)]">
+                    选择左侧任务查看实时日志与报告
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+
+        {showSettings && snapshot && (
+          <SettingsModal
+            snapshot={snapshot}
+            onClose={() => setShowSettings(false)}
+            onSaved={(updated) => setSnapshot(updated)}
+            onToast={showToast}
+          />
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-screen w-screen flex-col gap-2.5 overflow-hidden p-2.5">
@@ -543,7 +793,7 @@ export function App() {
                       <button
                         key={ws.id}
                         type="button"
-                        onClick={() => setActiveWorkspaceId(ws.id)}
+                        onClick={() => selectWorkspace(ws.id)}
                         className={`ui-btn flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs ${
                           selected
                             ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]'
@@ -654,6 +904,7 @@ export function App() {
           <WarRoom
             workspace={activeWorkspace}
             conversationId={activeConversationId}
+            adapters={snapshot?.adapters}
             agentDisplay={agentDisplay}
             onInspectRun={handleInspectRun}
             onPopOutRun={handlePopOutRun}

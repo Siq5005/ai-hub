@@ -1,14 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PLUGIN_DIST_FILES, REQUIRED_SERVER_FILES } from './build.mjs';
+import { MAX_DASHBOARD_BYTES, PLUGIN_DIST_FILES, REQUIRED_SERVER_FILES } from './build.mjs';
 import { APP_VERSION } from '../src/version.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const requiredFiles = ['.gitignore', 'LICENSE', 'config.example.json', 'README.md'];
-const ignoredDirs = new Set(['node_modules', 'dist', 'build-plugin', '.git']);
+const ignoredDirs = new Set(['node_modules', 'dist', 'dist-mcp', 'build-plugin', '.git']);
 const scanRoots = [
-  'bin', 'src', 'plugin', 'scripts', 'test', 'package.json', 'package-lock.json',
+  'bin', 'src', 'web', 'plugin', 'scripts', 'test', 'package.json', 'package-lock.json',
   'README.zh-CN.md', 'CONTRIBUTING.md', ...requiredFiles,
 ];
 const personalPath = /\/(?:Users|home)\/[A-Za-z0-9._-]+\//;
@@ -38,8 +38,13 @@ function scan(file, problems) {
 
 try {
   const problems = [];
-  for (const file of ['package.json', 'plugin/plugin.json']) {
-    const { version } = JSON.parse(fs.readFileSync(path.join(root, file), 'utf8'));
+  for (const file of ['package.json', 'plugin/plugin.json', 'build-plugin/plugin.json']) {
+    const full = path.join(root, file);
+    if (!fs.existsSync(full)) {
+      problems.push(`${file}: manifest is missing`);
+      continue;
+    }
+    const { version } = JSON.parse(fs.readFileSync(full, 'utf8'));
     if (version !== APP_VERSION) problems.push(`${file}: version must equal APP_VERSION (${APP_VERSION})`);
   }
   const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
@@ -67,10 +72,38 @@ try {
   for (const directory of ['dist', path.join('build-plugin', 'dist')]) {
     for (const file of new Set([...PLUGIN_DIST_FILES, ...REQUIRED_SERVER_FILES])) {
       const artifact = path.join(directory, file);
-      if (!fs.statSync(path.join(root, artifact), { throwIfNoEntry: false })?.isFile()) {
+      const st = fs.statSync(path.join(root, artifact), { throwIfNoEntry: false });
+      if (!st?.isFile()) {
         problems.push(`${artifact}: build artifact is missing`);
+      } else if (file === 'dashboard.html') {
+        if (st.size === 0 || st.size > MAX_DASHBOARD_BYTES) {
+          problems.push(`${artifact}: invalid MCP App size (${st.size} bytes)`);
+        } else {
+          const html = fs.readFileSync(path.join(root, artifact), 'utf8');
+          if (!html.includes('<!DOCTYPE html>') || /<script\b[^>]*\bsrc=/i.test(html) || /<link\b[^>]*rel=["']stylesheet["'][^>]*href=/i.test(html)) {
+            problems.push(`${artifact}: MCP App HTML must be self-contained without external script/stylesheet links`);
+          }
+        }
       }
     }
+    const spaEntry = path.join(directory, 'web', 'index.html');
+    const spaFull = path.join(root, spaEntry);
+    if (!fs.statSync(spaFull, { throwIfNoEntry: false })?.isFile()) {
+      problems.push(`${spaEntry}: React Web SPA artifact is missing`);
+    } else {
+      const spaHtml = fs.readFileSync(spaFull, 'utf8');
+      for (const match of spaHtml.matchAll(/(?:src|href)=["'](\/assets\/[^"']+)["']/g)) {
+        const assetPath = path.join(root, directory, 'web', match[1].replace(/^\/+/, ''));
+        if (!fs.statSync(assetPath, { throwIfNoEntry: false })?.isFile()) {
+          problems.push(`${directory}/web${match[1]}: referenced SPA asset is missing`);
+        }
+      }
+    }
+  }
+  const distDash = path.join(root, 'dist', 'dashboard.html');
+  const stagedDash = path.join(root, 'build-plugin', 'dist', 'dashboard.html');
+  if (fs.existsSync(distDash) && fs.existsSync(stagedDash) && !fs.readFileSync(distDash).equals(fs.readFileSync(stagedDash))) {
+    problems.push('build-plugin/dist/dashboard.html: staged MCP App differs from dist/dashboard.html');
   }
   if (problems.length) throw new Error(problems.join('\n'));
   console.log(`[ai-hub] Release checks passed for v${APP_VERSION}.`);

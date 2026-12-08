@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, formatClock, formatDuration, formatTokens } from '../lib/api';
+import { isEmbeddedMcpApp } from '../lib/mcpBridge';
 import type { RunDetail, RunLogEntry } from '../lib/types';
 import { SafeMarkdown } from './SafeMarkdown';
 
@@ -93,6 +94,16 @@ export function RunProcessView({
     setLoading(true);
     setDetail(null);
     fetchDetail();
+
+    if (isEmbeddedMcpApp) {
+      const poll = setInterval(() => {
+        setDetail((curr) => {
+          if (curr?.run.status === 'running') fetchDetail();
+          return curr;
+        });
+      }, 2500);
+      return () => clearInterval(poll);
+    }
 
     const es = new EventSource('/api/events');
     const onLog = (evt: MessageEvent) => {

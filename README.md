@@ -1,167 +1,74 @@
-# AI Hub
+# AI Hub v3.0
 
-> **English** | [简体中文](./README.zh-CN.md)
+[中文文档](./README.zh-CN.md)
 
-[![Version](https://img.shields.io/badge/version-2.0.0-38bdf8.svg)](https://github.com/Siq5005/ai-hub/releases/tag/v2.0.0)
-[![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](./LICENSE)
-[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.15%20%7C%20%3E%3D23.8-818cf8.svg)](https://nodejs.org/)
-[![MCP](https://img.shields.io/badge/Protocol-MCP%20%2B%20SSE-f59e0b.svg)](https://modelcontextprotocol.io/)
+**AI Hub** is a local-first, host-agnostic **Multi-Agent Command Center & MCP Orchestrator**.
 
-**AI Hub** is a local-first, zero-polling **Multi-CLI AI Orchestrator, MCP Server & Real-Time Data Hub**.  
-It lets a lead coding agent (such as **Antigravity**) delegate read-only codebase scouting to **DSH CLI** and heavy backend planning, chunked implementation, and double-blind L2 reviews to **Codex CLI** — while tracking real token usage across all three agents, enforcing local security boundaries, and persisting versioned interface contracts in SQLite.
+Orchestrate multiple local coding CLI agents (**Codex**, **DSH / DeepSeek**, **Claude Code**, **Gemini CLI**, and any **Custom CLI**) from either a standalone desktop-grade **War Room Web UI** (`ai-hub serve`) or any **MCP host** (`ai-hub mcp` for Antigravity, Claude Code, Cursor, Windsurf, and more) backed by one unified local core (`SQLite + Unix Socket IPC`).
 
----
+## What's New in v3.0.0
 
-## Why AI Hub?
+- **Host-Agnostic Single Core (`ai-hub serve` / `ai-hub mcp` / `ai-hub init`)**: One local execution daemon (`SQLite WAL` + private `0600` Unix socket IPC) shared seamlessly across standalone browsers and multiple MCP hosts with single-writer locking and cross-client cancellation.
+- **Unified War Room UI (React + Tailwind v4 + Vite)**:
+  - **Dual Theme**: Native **OxideTerm Carbon Dark** (default) + 1-click **Frosted Light Workbench** with floating rounded panes and collapsible **Agent Trace** telemetry bar.
+  - **Eta-Style Orchestration**: Unified main conversation stream with `@codex` / `@dsh` / `@claude` / `@gemini` / `@<custom>` / `@all` dynamic mentions, side-by-side **Double-Blind Planning & Review**, cross-turn session resumption (`--resume`), in-pane **Process Inspector** tabs, standalone pop-out sub-agent windows (`/runs/:id`), live **Git Diff Viewer**, and **Versioned Contracts & Decisions**.
+  - **Single-File React MCP App (`dist/dashboard.html`)**: Same React UI bundled into a self-contained `<10 MiB` HTML file for embedded MCP App hosts (Antigravity / Claude Desktop).
+- **Pluggable CLI Adapters**:
+  - Built-in support for `codex`, `dsh`, `claude` (`Claude Code` with `stream-json` usage & isolated cross-turn resume), and `gemini` (`Gemini CLI`).
+  - User-defined `customAdapters` in `config.json` or the Settings modal, guarded by strict ID, argv, and environment allowlist validation (never `shell: true`).
+- **Hardened Local Security**:
+  - Loopback-only (`127.0.0.1`), 60-second single-use bootstrap exchange → `HttpOnly; SameSite=Strict` session cookie + `X-AI-Hub-CSRF` header, `Host`/`Origin` verification, secret redaction before SQLite persistence, and loader-var stripping (`LD_PRELOAD`, `DYLD_*`, `NODE_OPTIONS`).
 
-- **Save expensive lead-agent quota**: Offload high-volume read-only codebase scans to fast, low-cost CLI inspectors (`dsh_inspect`) and chunked backend/script/test work to dedicated backend CLIs (`codex_exec_backend`).
-- **True double-blind planning & review**: Run independent architecture proposals (`codex_plan_backend(blind_mode=true)`) and blocking L2 reviews (`codex_review(blind_mode=true)`) without leaking lead-agent bias.
-- **Zero-polling async wakeup**: Long tasks automatically detach (`async: true` or `soft_wait_sec`) and return a shell-safe `wait-run.mjs` SSE waiter — no MCP 3-minute timeouts, no `sleep` polling loops.
-- **Honest, real token accounting**: Collects exact token usage from all three agents (Codex JSONL, DSH multi-frame Zstandard sessions, and Antigravity transcripts) with explicit `reported` vs `unknown` semantics and strict isolation of demo runs.
-- **Local security floor by default**: Loopback-only HTTP server with per-instance random session tokens, zero wildcard CORS, strict `Host`/`Origin` enforcement, CSRF-resistant writes, child env allowlists, secret redaction, and single-instance SQLite ownership locking.
+## Host Compatibility Matrix
 
----
-
-## Architecture
-
-```mermaid
-flowchart TB
-  Lead["Lead Agent (Antigravity / MCP Host)"]
-  MCP["AI Hub MCP Server (stdio JSON-RPC)"]
-  Disp["Unified Dispatcher\n(Concurrency + Canonical Workdir Write Mutex)"]
-  DB[("SQLite WAL + PRAGMA user_version\nruns / run_logs / contracts / contract_revisions")]
-  HTTP["Loopback HTTP + SSE Server (127.0.0.1)\nRandom Token Auth + Host/Origin Guard"]
-  UI["Live Dashboard\n(Embedded MCP App & Standalone Browser)"]
-  Wait["wait-run.mjs\n(Zero-Polling SSE Wakeup)"]
-
-  Codex["Codex CLI Adapter\n(plan / exec / L2 review)\nEnv Allowlist + JSONL Usage"]
-  DSH["DSH CLI Adapter\n(L1 Read-Only Scout + Git Guard)\nMulti-Frame Zstd Usage"]
-  Usage["Usage Collectors\n(Transcript + Zstd + Backfill)"]
-
-  Lead <-->|MCP Tools & App| MCP
-  MCP --> Disp
-  Disp --> Codex
-  Disp --> DSH
-  Codex --> DB
-  DSH --> DB
-  Usage --> DB
-  MCP --> DB
-  DB --> HTTP
-  HTTP <-->|X-AI-Hub-Token / SSE| UI
-  HTTP <-->|Bearer Token / SSE| Wait
-```
-
----
-
-## Key Features (v2.0.0)
-
-### 1. Multi-CLI Orchestration & Adapter Registry
-- Formal adapter descriptors in [`src/adapters.mjs`](./src/adapters.mjs) (`antigravity`, `codex`, `dsh`) declaring capabilities, sandbox policy, allowed child env prefixes, and usage sources, exposed via `GET /api/adapters`.
-- Canonical worktree write mutex in [`src/dispatch.mjs`](./src/dispatch.mjs) prevents concurrent write jobs from colliding in the same repository (including subdirectories and symlinks), while exempting isolated `--worktree` runs.
-- Configurable **Persona Presets** (`default` neutral open-source labels vs `neon-trio`) switchable from Dashboard Settings or `AI_HUB_PERSONA`.
-
-### 2. Real Token Usage Across All 3 Agents
-| Agent | Usage Source | Accounting Semantics |
-| :--- | :--- | :--- |
-| **Codex CLI** | Native JSONL stream `usage` | Distinguishes explicitly reported `0` from absent (`null`) |
-| **DSH CLI** | Local `.zstd` session logs via Node built-in multi-frame `zstdDecompressSync` | Sums `inputTokens + cacheReadTokens + cacheWriteTokens` and `outputTokens` |
-| **Antigravity** | Local `transcript.jsonl` time-window collector + optional explicit args | Sums `input_tokens + cache_read_tokens` and `output_tokens` |
-
-- Idempotent historical backfill runs on primary startup and on-demand via `POST /api/usage/backfill` (`app_backfill_usage`).
-- Query aggregated usage & delegation ratio via `GET /api/usage?window=24h|7d|30d|all` or MCP `hub_get_usage`. Demo runs are isolated into `totals.demo_runs`.
-
-### 3. Versioned Contracts & Decision / Pitfall Log
-- Transactional SQLite schema migrations (`PRAGMA user_version` `0 → 1 → 2`).
-- Categorize shared project knowledge by `kind`: `contract` | `decision` | `pitfall` | `guardrail`, scoped by `workspace_id`.
-- Immutable `contract_revisions` history with optimistic concurrency control (`expected_revision` → `409 CONFLICT`).
-
-### 4. Security Floor
-- **Loopback HTTP Auth**: Generates a 32-byte random hex token written atomically (`0600`) to `<dataDir>/hub-auth.json`. Removes `Access-Control-Allow-Origin: *`, validates `Host` and `Origin` (`403 FORBIDDEN`), requires `Authorization: Bearer` or `X-AI-Hub-Token` on all `POST` endpoints (CSRF-resistant), and aborts `>1 MB` payloads with `413` + graceful socket close.
-- **Subprocess Isolation & Redaction**: [`src/security.mjs`](./src/security.mjs) passes only an explicit environment allowlist per runner (never leaking unrelated host credentials) and redacts API keys, Bearer tokens, and PEM private keys before SQLite persistence.
-- **Single-Instance Ownership Lock**: `<dataDir>/hub.lock` prevents a secondary MCP instance from erroneously failing live `running` tasks owned by an active instance.
-
----
-
-## Requirements
-
-- **Node.js `^22.15.0 || >=23.8.0`** (uses built-in `node:sqlite` and native `node:zlib` Zstandard decompression; zero native C++ addons to compile).
-- Optional CLIs on `PATH` (or configured via Settings / `extraPaths` / `AI_HUB_EXTRA_PATHS`):
-  - `codex` (OpenAI Codex CLI)
-  - `dsh` (DeepSeek Harness CLI)
-  - Or toggle **Demo Mode** to explore the full hub workflow without local CLIs.
-
----
+| Host / Client | Connection Mode | War Room UI | MCP Tools (19) | Setup Command |
+|---|---|---|---|---|
+| **Standalone Browser** | `ai-hub serve` (HTTP + SSE) | Full 3-Pane War Room | Via Web UI | `npx ai-hub serve` |
+| **Antigravity** | Native Plugin + MCP App | Embedded MCP App + Browser | Full (incl. `open_ai_hub`) | `npm run deploy` |
+| **Claude Code** | Standard MCP (`stdio`) | Browser (`ai-hub serve`) | Full (`adapter_dispatch`, etc.) | `ai-hub init --host=claude-code` |
+| **Cursor** | Standard MCP (`stdio`) | Browser (`ai-hub serve`) | Full | `ai-hub init --host=cursor` |
+| **Windsurf** | Standard MCP (`stdio`) | Browser (`ai-hub serve`) | Full | `ai-hub init --host=windsurf` |
 
 ## Quick Start
+
+Requires **Node.js `>=22.15.0`** (uses built-in `node:sqlite` and `node:zlib`).
 
 ```bash
 git clone https://github.com/Siq5005/ai-hub.git
 cd ai-hub
 npm install
 npm run build
+
+# 1. Start the standalone War Room Web UI (opens browser with 60s bootstrap link)
+node bin/ai-hub.mjs serve
+
+# 2. Or print/write MCP config for your favorite host
+node bin/ai-hub.mjs init --host=claude-code
+node bin/ai-hub.mjs init --host=cursor
+node bin/ai-hub.mjs init --host=windsurf
+
+# 3. Or deploy as an Antigravity plugin (atomic upgrade, preserves SQLite & config)
+npm run deploy
+```
+
+## Pluggable CLI Adapters
+
+Configure built-in or custom CLI agents in `config.json` (see [config.example.json](./config.example.json)) or directly in the **Settings** modal:
+
+- **`@codex`**: Architecture planning, chunked backend coding (`workspace-write`), cross-turn `--resume`, and L2 red-line review.
+- **`@dsh`**: Fast strictly read-only codebase scouting & L1 inspection with Git worktree cleanliness guard.
+- **`@claude`**: Claude Code CLI (`--output-format stream-json`), plan/acceptEdits modes, real token capture, and workspace/permission-isolated `--resume`.
+- **`@gemini`**: Gemini CLI (`--output-format stream-json`) with automatic plain-text fallback.
+- **`customAdapters`**: Register any local CLI (e.g., `aider`, `opencode`) with `readOnlyArgs`, `execArgs`, `{{prompt}}` substitution, and explicit `envAllowPrefixes`.
+
+## Verification & Release Gate
+
+```bash
+npx tsc -p web/tsconfig.json --noEmit
 npm test
 npm run check:release
 ```
 
-### Verification & Release Commands
+## License
 
-| Command | What It Does |
-| :--- | :--- |
-| `npm run build` | Bundles the single-file Dashboard HTML and stages the complete plugin into `build-plugin/` |
-| `npm test` | Runs all 28 live end-to-end mechanical guard checks (`test/verify.mjs`) against `build-plugin/` |
-| `npm run check:release` | Verifies version alignment, required OSS files, staged artifacts, and zero personal paths/secrets |
-| `npm run deploy` | Atomically deploys `build-plugin/` to `~/.gemini/config/plugins/ai-hub` (or `AI_HUB_DEPLOY_DIR`) with backup/rollback and preserves `data/` |
-
-### Configuration
-
-Copy and adapt [`config.example.json`](./config.example.json) into your data directory (default `~/.gemini/config/plugins/ai-hub/data/config.json`, or override via `AI_HUB_DATA_DIR`).
-
-Key environment overrides (never written back into `config.json`):
-- `AI_HUB_DATA_DIR` — custom SQLite/config directory
-- `AI_HUB_HTTP_PORT` — preferred loopback HTTP port (default `19889`, auto-fallback if occupied)
-- `AI_HUB_PERSONA` — `default` or `neon-trio`
-- `AI_HUB_EXTRA_PATHS` — delimiter-separated absolute directories appended to CLI lookup `PATH`
-- `AI_HUB_DEPLOY_DIR` — custom plugin install target for `npm run deploy`
-
----
-
-## MCP Tools & HTTP API Reference
-
-### MCP Tools
-
-| Tool | Description |
-| :--- | :--- |
-| `open_ai_hub` | Open the real-time Dashboard (`overview` / `runs` / `contracts` / `settings`) |
-| `hub_sync_agent_status` | Report lead agent state (`planning` / `running` / `idle` / `error`) and record run tokens |
-| `dsh_inspect` | Run strictly read-only L1 codebase scouting, style, or security audits |
-| `codex_plan_backend` | Run read-only architecture planning (supports `blind_mode: true`) |
-| `codex_exec_backend` | Run chunked backend/script/test implementation (`resume_session_id`, `use_worktree`, `test_cmd`) |
-| `codex_review` | Run L2 blocking review (`blind_mode: true`, `scope: "diff" \| "files"`, `high_risk`) |
-| `hub_create_contract` | Create or revise a versioned contract, decision, pitfall, or guardrail (`expected_revision`) |
-| `hub_list_contracts` | List compact contracts filtered by `workspace_id`, `kind`, and `status` |
-| `hub_get_summary` | Return multi-agent status, CLI health, and recent runs |
-| `hub_get_usage` | Return real usage & delegation analytics (`24h` / `7d` / `30d` / `all`) |
-
-### Loopback HTTP Endpoints (`127.0.0.1:<port>`)
-
-- `GET /health` — minimal liveness probe (`{ ok, service, version }`, unauthenticated)
-- `GET /` — standalone Dashboard (sets `HttpOnly; SameSite=Strict` cookie + `<meta name="ai-hub-token">`)
-- `GET /api/state` · `GET /api/events` (SSE) · `GET /api/adapters` · `GET /api/usage?window=7d`
-- `GET /api/runs/:id` · `GET /api/contracts` · `GET /api/contracts/:id`
-- `POST /api/dispatch` · `POST /api/runs/:id/kill` · `POST /api/config` · `POST /api/contracts` · `POST /api/usage/backfill` · `POST /api/clear`
-
----
-
-## Roadmap
-
-- **v2.1 · Dashboard Visual & UX Overhaul (Next)**: Redesign the Dashboard UI with richer visual hierarchy, interactive run diff/log viewer, contract revision diff view, responsive layout polish, and smoother motion.
-- **v2.2 · Pluggable External CLI Adapters**: Declarative custom CLI adapter definitions (Claude Code, Gemini CLI, OpenCode, etc.) via config without code changes.
-- **v2.3 · Workspace Context Packs**: One-click export/injection of active contracts, decisions, and pitfall guardrails when starting fresh agent sessions.
-
----
-
-## Contributing & License
-
-Contributions, bug reports, and ideas are warmly welcome — see [CONTRIBUTING.md](./CONTRIBUTING.md).
-
-Released under the [MIT License](./LICENSE).
+[MIT](./LICENSE)

@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { api, formatClock, formatDuration, formatTokens, makeIdempotencyKey } from '../lib/api';
 import type {
+  AdapterDescriptor,
   AgentJobRecord,
   ConversationDetail,
   ConversationEvent,
@@ -28,6 +29,7 @@ import { SafeMarkdown } from './SafeMarkdown';
 interface WarRoomProps {
   workspace: WorkspaceRecord | null;
   conversationId: string | null;
+  adapters?: AdapterDescriptor[];
   agentDisplay: (id: string) => { icon: string; name: string };
   onInspectRun: (runId: string) => void;
   onPopOutRun: (runId: string) => void;
@@ -41,17 +43,19 @@ const MODE_OPTIONS: Array<{
   hint: string;
   icon: React.ComponentType<{ className?: string }>;
 }> = [
-  { id: 'chat', label: '对话 / 执行', hint: '调度主 Agent 编写或修改代码，支持跨轮续聊', icon: Zap },
+  { id: 'exec', label: '代码执行', hint: '调度目标 Agent 编写或修改代码（全适配器语义一致，支持续聊）', icon: Zap },
   { id: 'inspect', label: '只读侦察', hint: '快速只读代码摸底与安全初筛（默认 DSH）', icon: Radar },
   { id: 'plan', label: '方案规划', hint: '只读架构设计与接口规划（默认 Codex）', icon: Compass },
   { id: 'blind_plan', label: '双盲规划', hint: '两个 Agent 隔离独立规划并并排对比结果', icon: Columns2 },
   { id: 'blind_review', label: '双盲评审', hint: '双盲红线审查与安全并发风险排查', icon: ShieldCheck },
 ];
 
-const MENTIONS = [
-  { token: '@codex', desc: '指派 Codex（规划 / 编码 / 深度审查）' },
-  { token: '@dsh', desc: '指派 DSH（高速只读代码摸底）' },
-  { token: '@all', desc: '同时派发双 Agent 并行对比' },
+const FALLBACK_MENTIONS = [
+  { token: '@codex', desc: 'Codex（规划 / 编码 / 深度审查）' },
+  { token: '@dsh', desc: 'DSH（高速只读代码摸底）' },
+  { token: '@claude', desc: 'Claude Code（规划 / 编码 / 续聊）' },
+  { token: '@gemini', desc: 'Gemini CLI（规划 / 编码 / 审查）' },
+  { token: '@all', desc: '并行派发多 Agent 对比' },
 ];
 
 function parseMeta(raw: string): Record<string, unknown> {
@@ -114,6 +118,7 @@ function statusCn(status: string) {
 export function WarRoom({
   workspace,
   conversationId,
+  adapters,
   agentDisplay,
   onInspectRun,
   onPopOutRun,
@@ -123,7 +128,7 @@ export function WarRoom({
   const [detail, setDetail] = useState<ConversationDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [prompt, setPrompt] = useState('');
-  const [mode, setMode] = useState<TurnMode>('chat');
+  const [mode, setMode] = useState<TurnMode>('exec');
   const [resume, setResume] = useState(true);
   const [useWorktree, setUseWorktree] = useState(false);
   const [highRisk, setHighRisk] = useState(false);
@@ -131,6 +136,7 @@ export function WarRoom({
   const [traceOpen, setTraceOpen] = useState(true);
   const [liveSnippets, setLiveSnippets] = useState<Record<string, string>>({});
   const lastSeqRef = useRef(0);
+  const pendingSubmissionRef = useRef<{ signature: string; key: string } | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const loadConversation = async (id: string) => {
@@ -187,23 +193,58 @@ export function WarRoom({
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, [detail?.messages.length, detail?.jobs.length]);
 
+  const dynamicMentions = useMemo(() => {
+    const cliAdapters = (adapters || []).filter((a) => a.kind === 'cli' && a.enabled !== false);
+    if (cliAdapters.length === 0) return FALLBACK_MENTIONS;
+    const list = cliAdapters.map((a) => ({
+      token: `@${a.id}`,
+      desc: `${a.name || a.modelLabel || a.id}${a.found ? '' : '（未检测到/演示）'}`,
+    }));
+    list.push({ token: '@all', desc: '同时派发多 Agent 并行对比' });
+    return list;
+  }, [adapters]);
+
+  const mentionPlaceholder = useMemo(() => {
+    const tokens = dynamicMentions.slice(0, 5).map((m) => m.token).join(' / ');
+    return `输入指令，使用 ${tokens} 指定 Agent（⌘ + Enter 发送）...`;
+  }, [dynamicMentions]);
+
   const showMentions = useMemo(() => {
-    const match = prompt.match(/(?:^|\s)@([a-zA-Z]*)$/);
+    const match = prompt.match(/(?:^|\s)@([a-zA-Z0-9_-]*)$/);
     if (!match) return [];
     const prefix = `@${match[1].toLowerCase()}`;
-    return MENTIONS.filter((m) => m.token.startsWith(prefix));
-  }, [prompt]);
+    return dynamicMentions.filter((m) => m.token.startsWith(prefix));
+  }, [prompt, dynamicMentions]);
 
   const insertMention = (token: string) => {
-    setPrompt((prev) => prev.replace(/(^|\s)@[a-zA-Z]*$/, `$1${token} `));
+    setPrompt((prev) => prev.replace(/(^|\s)@[a-zA-Z0-9_-]*$/, `$1${token} `));
   };
+
+  const conversationReady = Boolean(
+    workspace &&
+      conversationId &&
+      detail &&
+      detail.conversation.id === conversationId &&
+      detail.conversation.workspace_id === workspace.id
+  );
 
   const handleSend = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!conversationId || !prompt.trim() || sending) return;
+    if (!conversationReady || !conversationId || !prompt.trim() || sending) return;
     setSending(true);
-    const idempotencyKey = makeIdempotencyKey();
     const submittedText = prompt.trim();
+    const signature = JSON.stringify({
+      conversationId,
+      prompt: submittedText,
+      mode,
+      resume,
+      useWorktree,
+      highRisk,
+    });
+    if (!pendingSubmissionRef.current || pendingSubmissionRef.current.signature !== signature) {
+      pendingSubmissionRef.current = { signature, key: makeIdempotencyKey() };
+    }
+    const idempotencyKey = pendingSubmissionRef.current.key;
     try {
       await api.submitTurn(conversationId, {
         prompt: submittedText,
@@ -213,10 +254,11 @@ export function WarRoom({
         use_worktree: useWorktree,
         high_risk: highRisk,
       });
+      pendingSubmissionRef.current = null;
       setPrompt('');
       await loadConversation(conversationId);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '发送失败');
+      onToast(err instanceof Error ? err.message : '发送失败（重试将自动复用同一幂等键）');
     } finally {
       setSending(false);
     }
@@ -718,15 +760,15 @@ export function WarRoom({
                 />
                 续聊上下文
               </label>
-              {mode === 'chat' && (
-                <label className="inline-flex cursor-pointer items-center gap-1.5">
+              {(mode === 'chat' || mode === 'exec') && (
+                <label className="inline-flex cursor-pointer items-center gap-1.5" title="仅 Codex 执行模式支持独立 git worktree">
                   <input
                     type="checkbox"
                     checked={useWorktree}
                     onChange={(e) => setUseWorktree(e.target.checked)}
                     className="h-3.5 w-3.5 accent-[var(--accent-solid)]"
                   />
-                  独立 Worktree
+                  Codex Worktree
                 </label>
               )}
               {mode === 'blind_review' && (
@@ -771,12 +813,12 @@ export function WarRoom({
                     handleSend();
                   }
                 }}
-                placeholder="输入指令，使用 @codex / @dsh / @all 指定 Agent（⌘ + Enter 发送）..."
+                placeholder={mentionPlaceholder}
                 className="max-h-40 min-h-[44px] flex-1 resize-none bg-transparent px-2.5 py-1.5 text-[13.5px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
               />
               <button
                 type="submit"
-                disabled={sending || !prompt.trim()}
+                disabled={sending || !prompt.trim() || !conversationReady}
                 className="ui-btn ui-btn-primary inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl px-4 text-xs font-semibold disabled:opacity-40"
               >
                 {sending ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <SendHorizontal className="h-3.5 w-3.5" />}

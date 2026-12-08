@@ -1,3 +1,4 @@
+import { callMcpTool, isEmbeddedMcpApp } from './mcpBridge';
 import type {
   ContractDetail,
   ConversationDetail,
@@ -79,21 +80,46 @@ export const api = {
     setCsrfToken('');
   },
 
-  // Hub state, runs, usage, contracts, config
-  getState: () => requestJson<DashboardSnapshot>('/api/state'),
-  getRunDetail: (runId: string) => requestJson<RunDetail>(`/api/runs/${encodeURIComponent(runId)}`),
+  // Hub state, runs, usage, contracts, config (transparently routed to MCP App host when embedded)
+  getState: () =>
+    isEmbeddedMcpApp
+      ? callMcpTool<DashboardSnapshot>('app_get_dashboard_state')
+      : requestJson<DashboardSnapshot>('/api/state'),
+  getRunDetail: (runId: string) =>
+    isEmbeddedMcpApp
+      ? callMcpTool<RunDetail>('app_get_run_logs', { run_id: runId })
+      : requestJson<RunDetail>(`/api/runs/${encodeURIComponent(runId)}`),
   killRun: (runId: string) =>
-    requestJson<{ killed: boolean }>(`/api/runs/${encodeURIComponent(runId)}/kill`, {
-      method: 'POST',
-      body: '{}',
-    }),
-  getUsage: (window: string) => requestJson<UsageReport>(`/api/usage?window=${encodeURIComponent(window)}`),
+    isEmbeddedMcpApp
+      ? callMcpTool<{ killed: boolean }>('app_kill_run', { run_id: runId })
+      : requestJson<{ killed: boolean }>(`/api/runs/${encodeURIComponent(runId)}/kill`, {
+          method: 'POST',
+          body: '{}',
+        }),
+  getUsage: (window: string) =>
+    isEmbeddedMcpApp
+      ? callMcpTool<UsageReport>('hub_get_usage', { window })
+      : requestJson<UsageReport>(`/api/usage?window=${encodeURIComponent(window)}`),
   backfillUsage: () =>
-    requestJson<{ scanned: number; updated: number; dshUpdated: number; antigravityUpdated: number; usage7d?: UsageReport }>(
-      '/api/usage/backfill',
-      { method: 'POST', body: '{}' }
-    ),
-  getContract: (id: string) => requestJson<ContractDetail>(`/api/contracts/${encodeURIComponent(id)}`),
+    isEmbeddedMcpApp
+      ? callMcpTool<{
+          scanned: number;
+          updated: number;
+          dshUpdated: number;
+          antigravityUpdated: number;
+          usage7d?: UsageReport;
+        }>('app_backfill_usage')
+      : requestJson<{
+          scanned: number;
+          updated: number;
+          dshUpdated: number;
+          antigravityUpdated: number;
+          usage7d?: UsageReport;
+        }>('/api/usage/backfill', { method: 'POST', body: '{}' }),
+  getContract: (id: string) =>
+    isEmbeddedMcpApp
+      ? callMcpTool<ContractDetail>('app_get_contract', { id })
+      : requestJson<ContractDetail>(`/api/contracts/${encodeURIComponent(id)}`),
   saveContract: (payload: {
     id?: string;
     title: string;
@@ -105,19 +131,25 @@ export const api = {
     expected_revision?: number;
     change_note?: string;
   }) =>
-    requestJson<{ contract: ContractDetail }>('/api/contracts', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    isEmbeddedMcpApp
+      ? callMcpTool<{ contract: ContractDetail }>('hub_create_contract', payload)
+      : requestJson<{ contract: ContractDetail }>('/api/contracts', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
   updateConfig: (payload: Record<string, unknown>) =>
-    requestJson<DashboardSnapshot>('/api/config', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    isEmbeddedMcpApp
+      ? callMcpTool<DashboardSnapshot>('app_update_config', payload)
+      : requestJson<DashboardSnapshot>('/api/config', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        }),
   clearHistory: () =>
-    requestJson<DashboardSnapshot>('/api/clear', { method: 'POST', body: '{}' }),
+    isEmbeddedMcpApp
+      ? callMcpTool<DashboardSnapshot>('app_clear_history')
+      : requestJson<DashboardSnapshot>('/api/clear', { method: 'POST', body: '{}' }),
 
-  // v3 War Room Workspaces & Conversations
+  // v3 War Room Workspaces & Conversations (Standalone Browser Mode)
   listWorkspaces: () => requestJson<{ workspaces: WorkspaceRecord[] }>('/api/v3/workspaces'),
   upsertWorkspace: (payload: { root_path: string; name?: string; default_branch?: string }) =>
     requestJson<{ workspace: WorkspaceRecord }>('/api/v3/workspaces', {

@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { PERSONA_PRESETS } from './adapters.mjs';
+import { CLI_DEFAULTS, getAdapterDescriptors, PERSONA_PRESETS, validateCustomAdapters } from './adapters.mjs';
 import { buildSafeChildEnv, redactSecrets, validateExtraArgs } from './security.mjs';
 
 export const DEFAULT_CONFIG = {
@@ -24,6 +24,8 @@ export const DEFAULT_CONFIG = {
   antigravity: {
     modelLabel: 'Gemini 4 Neon',
   },
+  ...CLI_DEFAULTS,
+  customAdapters: [],
   concurrency: { codex: 2, dsh: 4 },
   httpPort: 19889,
   enableHttpServer: true,
@@ -32,7 +34,8 @@ export const DEFAULT_CONFIG = {
   extraPaths: [],
 };
 
-const editableSections = ['codex', 'dsh', 'antigravity', 'concurrency'];
+const cliSections = ['codex', 'dsh', ...Object.keys(CLI_DEFAULTS)];
+const editableSections = [...cliSections, 'antigravity', 'concurrency'];
 const probeTtlMs = 15000;
 let probeCache;
 
@@ -76,6 +79,7 @@ export function getPlatformExtraPaths(platform = process.platform, extraPaths = 
     '/opt/homebrew/bin',
     '/usr/local/bin',
     localBin,
+    path.join(home, '.npm-global', 'bin'),
   ] : [
     localBin,
     '/usr/local/bin',
@@ -93,7 +97,7 @@ export function getEnhancedPath(extraPaths = []) {
   return merged.join(path.delimiter);
 }
 
-function editableConfig(input) {
+function editableConfig(input, customAdapters = []) {
   const result = {};
   for (const section of editableSections) {
     const fields = {};
@@ -116,6 +120,17 @@ function editableConfig(input) {
   if (validPersona(input?.persona)) result.persona = input.persona;
   if (Array.isArray(input?.extraPaths) && input.extraPaths.every(validExtraPath)) {
     result.extraPaths = [...input.extraPaths];
+  }
+  if (input?.customAdapters !== undefined) {
+    try {
+      result.customAdapters = validateCustomAdapters(input.customAdapters);
+    } catch (err) {
+      throw new ConfigError(err.message);
+    }
+  }
+  for (const id of [...Object.keys(CLI_DEFAULTS), ...(result.customAdapters ?? customAdapters).map((adapter) => adapter.id)]) {
+    const limit = input?.concurrency?.[id];
+    if (Number.isFinite(limit) && limit > 0) result.concurrency[id] = Math.max(1, Math.floor(limit));
   }
   return result;
 }
@@ -140,8 +155,10 @@ function demoModeFromEnv() {
 
 function withEnvironment(config) {
   const merged = mergeConfig(config, {});
-  if (process.env.AI_HUB_CODEX_BIN) merged.codex.bin = process.env.AI_HUB_CODEX_BIN;
-  if (process.env.AI_HUB_DSH_BIN) merged.dsh.bin = process.env.AI_HUB_DSH_BIN;
+  for (const id of cliSections) {
+    const bin = process.env[`AI_HUB_${id.toUpperCase()}_BIN`];
+    if (bin) merged[id].bin = bin;
+  }
   const envPort = Number(process.env.AI_HUB_HTTP_PORT);
   if (validHttpPort(envPort)) merged.httpPort = envPort;
   if (demoModeFromEnv()) merged.demoMode = true;
@@ -163,7 +180,8 @@ export function loadConfig(dataDir) {
 }
 
 export function saveConfig(dataDir, partial) {
-  const patch = editableConfig(partial);
+  const previous = diskConfig(dataDir);
+  const patch = editableConfig(partial, previous.customAdapters);
   if (partial?.persona !== undefined && patch.persona === undefined) {
     throw new ConfigError('persona 必须是 default 或 neon-trio');
   }
@@ -174,18 +192,31 @@ export function saveConfig(dataDir, partial) {
     if (!validHttpPort(partial.httpPort)) throw new ConfigError('httpPort 必须是 1024..65535 范围内的整数');
     patch.httpPort = partial.httpPort;
   }
-  for (const runner of ['codex', 'dsh']) {
+  for (const runner of cliSections) {
     if (partial?.[runner]?.extraArgs !== undefined && !patch[runner].extraArgs) {
       throw new ConfigError(`${runner}.extraArgs 必须是有效的字符串数组`);
     }
   }
-  if (patch.codex.bin === process.env.AI_HUB_CODEX_BIN) delete patch.codex.bin;
-  if (patch.dsh.bin === process.env.AI_HUB_DSH_BIN) delete patch.dsh.bin;
+  for (const id of Object.keys(CLI_DEFAULTS)) {
+    const settings = partial?.[id];
+    if (settings === undefined) continue;
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
+      throw new ConfigError(`${id} 必须是配置对象`);
+    }
+    for (const key of Object.keys(CLI_DEFAULTS[id])) {
+      if (settings[key] !== undefined && !Object.hasOwn(patch[id], key)) {
+        throw new ConfigError(`${id}.${key} 配置无效`);
+      }
+    }
+  }
+  for (const id of cliSections) {
+    if (patch[id].bin === process.env[`AI_HUB_${id.toUpperCase()}_BIN`]) delete patch[id].bin;
+  }
   if (patch.demoMode === true && demoModeFromEnv()) delete patch.demoMode;
   if (patch.persona === process.env.AI_HUB_PERSONA) delete patch.persona;
-  const next = mergeConfig(diskConfig(dataDir), patch);
+  const next = mergeConfig(previous, patch);
   try {
-    for (const runner of ['codex', 'dsh']) validateExtraArgs(runner, next[runner].extraArgs);
+    for (const runner of cliSections) validateExtraArgs(runner, next[runner].extraArgs);
   } catch (err) {
     throw new ConfigError(err.message);
   }
@@ -213,8 +244,11 @@ export function probeBinary(bin, enhancedPath = getEnhancedPath()) {
   if (expanded.includes(path.sep)) {
     if (fs.existsSync(expanded)) {
       try {
+        if (!fs.statSync(expanded).isFile()) {
+          return { found: false, resolvedPath: expanded, version: null, error: '命令路径不是文件' };
+        }
         fs.accessSync(expanded, fs.constants.X_OK);
-        resolvedPath = expanded;
+        resolvedPath = path.resolve(expanded);
       } catch {
         return { found: false, resolvedPath: expanded, version: null, error: '文件存在但无执行权限' };
       }
@@ -225,6 +259,7 @@ export function probeBinary(bin, enhancedPath = getEnhancedPath()) {
       const keychainWrapper = path.join(os.homedir(), '.local', 'bin', 'dsh-codex');
       if (fs.existsSync(keychainWrapper)) {
         try {
+          if (!fs.statSync(keychainWrapper).isFile()) throw new Error('命令路径不是文件');
           fs.accessSync(keychainWrapper, fs.constants.X_OK);
           resolvedPath = keychainWrapper;
         } catch {
@@ -238,8 +273,9 @@ export function probeBinary(bin, enhancedPath = getEnhancedPath()) {
         const candidate = path.join(dir, expanded);
         if (fs.existsSync(candidate)) {
           try {
+            if (!fs.statSync(candidate).isFile()) continue;
             fs.accessSync(candidate, fs.constants.X_OK);
-            resolvedPath = candidate;
+            resolvedPath = path.resolve(candidate);
             break;
           } catch {
             // continue searching
@@ -269,30 +305,16 @@ export function probeBinary(bin, enhancedPath = getEnhancedPath()) {
 }
 
 export function probeAllClis(config, force = false) {
-  const enhancedPath = getEnhancedPath(config.extraPaths);
-  const key = JSON.stringify([config.codex.bin, config.dsh.bin, config.codex.modelLabel,
-    config.dsh.modelLabel, config.antigravity.modelLabel, enhancedPath]);
+  const enhancedPath = getEnhancedPath(config?.extraPaths);
+  const descriptors = getAdapterDescriptors(config);
+  const key = JSON.stringify([descriptors.map(({ id, bin, modelLabel, enabled }) => [id, bin, modelLabel, enabled]), enhancedPath]);
   if (!force && probeCache?.key === key && Date.now() < probeCache.expiresAt) return probeCache.result;
-  const result = {
-    codex: {
-      bin: config.codex.bin,
-      modelLabel: config.codex.modelLabel,
-      ...probeBinary(config.codex.bin, enhancedPath),
-    },
-    dsh: {
-      bin: config.dsh.bin,
-      modelLabel: config.dsh.modelLabel,
-      ...probeBinary(config.dsh.bin, enhancedPath),
-    },
-    antigravity: {
-      bin: 'agy',
-      modelLabel: config.antigravity.modelLabel,
-      found: true,
-      resolvedPath: 'embedded-host',
-      version: 'Antigravity Host',
-      error: null,
-    },
-  };
+  const result = Object.fromEntries(descriptors.map(({ id, kind, bin, modelLabel, enabled }) => {
+    const probe = kind === 'host' ? { found: true, resolvedPath: 'embedded-host', version: 'Antigravity Host', error: null }
+      : enabled ? probeBinary(bin, enhancedPath)
+        : { found: false, resolvedPath: null, version: null, error: null };
+    return [id, { bin, modelLabel, ...probe }];
+  }));
   probeCache = { key, result, expiresAt: Date.now() + probeTtlMs };
   return result;
 }
