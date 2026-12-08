@@ -32,7 +32,7 @@ function renderInline(text: string): React.ReactNode[] {
       nodes.push(
         <code
           key={key++}
-          className="rounded bg-white/[0.07] px-1.5 py-0.5 font-mono text-[12px] text-sky-200"
+          className="rounded-[2px] border border-white/[0.08] bg-white/[0.06] px-1.5 py-0.5 font-mono text-[12px] text-[#FDE68A]"
         >
           {token.slice(1, -1)}
         </code>
@@ -46,7 +46,7 @@ function renderInline(text: string): React.ReactNode[] {
             href={m[2]}
             target="_blank"
             rel="noopener noreferrer"
-            className="text-sky-400 underline decoration-sky-400/40 underline-offset-2 hover:text-sky-300"
+            className="text-[#F4B400] underline decoration-[#F4B400]/40 underline-offset-2 hover:text-[#FDE68A]"
           >
             {m[1]}
           </a>
@@ -75,16 +75,16 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   };
 
   return (
-    <div className="my-2.5 overflow-hidden rounded-lg border border-white/[0.08] bg-[#07090e]">
-      <div className="flex items-center justify-between border-b border-white/[0.06] bg-white/[0.02] px-3 py-1.5 text-[11px] text-zinc-400">
-        <span className="font-mono uppercase tracking-wider">{lang || 'code'}</span>
+    <div className="my-2.5 overflow-hidden rounded-[3px] border border-white/[0.1] bg-[#070708]">
+      <div className="flex items-center justify-between border-b border-white/[0.07] bg-[#111113] px-3 py-1.5 text-[10.5px] text-zinc-400">
+        <span className="font-mono uppercase tracking-[0.12em] text-zinc-400">{lang || 'CODE'}</span>
         <button
           type="button"
           onClick={handleCopy}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-zinc-400 transition hover:bg-white/[0.07] hover:text-zinc-200"
+          className="prts-btn inline-flex items-center gap-1 rounded-[2px] px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-100"
         >
           {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-          {copied ? '已复制' : '复制'}
+          {copied ? 'COPIED' : 'COPY'}
         </button>
       </div>
       <pre className="max-h-96 overflow-auto p-3 font-mono text-[12px] leading-relaxed text-zinc-200">
@@ -103,7 +103,6 @@ export function SafeMarkdown({ content, className = '' }: { content: string; cla
   while (i < lines.length) {
     const line = lines[i];
 
-    // Fenced code block
     const fence = line.match(/^```([A-Za-z0-9._-]*)\s*$/);
     if (fence) {
       const lang = fence[1] || '';
@@ -118,21 +117,19 @@ export function SafeMarkdown({ content, className = '' }: { content: string; cla
       continue;
     }
 
-    // Blank line
     if (!line.trim()) {
       i++;
       continue;
     }
 
-    // Heading
     const heading = line.match(/^(#{1,4})\s+(.+)$/);
     if (heading) {
       const level = heading[1].length;
       const cls =
         level === 1
-          ? 'mt-4 mb-2 text-base font-semibold text-zinc-100'
+          ? 'mt-4 mb-2 border-l-2 border-[#F4B400] pl-2.5 text-sm font-bold tracking-tight text-zinc-100'
           : level === 2
-            ? 'mt-3.5 mb-1.5 text-sm font-semibold text-zinc-100'
+            ? 'mt-3.5 mb-1.5 text-[13.5px] font-semibold text-zinc-100'
             : 'mt-2.5 mb-1 text-[13px] font-semibold text-zinc-200';
       blocks.push(
         <div key={key++} className={cls}>
@@ -143,14 +140,12 @@ export function SafeMarkdown({ content, className = '' }: { content: string; cla
       continue;
     }
 
-    // Horizontal rule
     if (/^[-*_]{3,}\s*$/.test(line.trim())) {
       blocks.push(<hr key={key++} className="my-3 border-white/[0.08]" />);
       i++;
       continue;
     }
 
-    // Blockquote
     if (line.startsWith('>')) {
       const quoteLines: string[] = [];
       while (i < lines.length && lines[i].startsWith('>')) {
@@ -160,7 +155,7 @@ export function SafeMarkdown({ content, className = '' }: { content: string; cla
       blocks.push(
         <blockquote
           key={key++}
-          className="my-2 border-l-2 border-sky-500/50 bg-sky-500/[0.04] py-1.5 pl-3 pr-2 text-[13px] text-zinc-300"
+          className="my-2 border-l-2 border-[#F4B400]/70 bg-[#F4B400]/[0.05] py-1.5 pl-3 pr-2 text-[13px] text-zinc-300"
         >
           {quoteLines.map((q, idx) => (
             <div key={idx}>{renderInline(q)}</div>
@@ -170,7 +165,6 @@ export function SafeMarkdown({ content, className = '' }: { content: string; cla
       continue;
     }
 
-    // Markdown table
     if (
       line.includes('|') &&
       i + 1 < lines.length &&
@@ -191,18 +185,18 @@ export function SafeMarkdown({ content, className = '' }: { content: string; cla
         i++;
       }
       blocks.push(
-        <div key={key++} className="my-2.5 overflow-x-auto rounded-lg border border-white/[0.07]">
+        <div key={key++} className="my-2.5 overflow-x-auto rounded-[3px] border border-white/[0.09]">
           <table className="w-full border-collapse text-left text-[12px]">
-            <thead className="bg-white/[0.03] text-zinc-400">
+            <thead className="bg-white/[0.04] text-zinc-400">
               <tr>
                 {headers.map((h, idx) => (
-                  <th key={idx} className="border-b border-white/[0.07] px-3 py-1.5 font-medium">
+                  <th key={idx} className="border-b border-white/[0.08] px-3 py-1.5 font-medium">
                     {renderInline(h)}
                   </th>
                 ))}
               </tr>
             </thead>
-            <tbody className="divide-y divide-white/[0.05] text-zinc-300">
+            <tbody className="divide-y divide-white/[0.06] text-zinc-300">
               {bodyRows.map((row, rIdx) => (
                 <tr key={rIdx} className="hover:bg-white/[0.02]">
                   {headers.map((_, cIdx) => (
@@ -219,7 +213,6 @@ export function SafeMarkdown({ content, className = '' }: { content: string; cla
       continue;
     }
 
-    // Unordered / ordered list
     if (/^\s*([-*+]|\d+\.)\s+/.test(line)) {
       const orderedMatch = line.match(/^\s*(\d+)\.\s+/);
       const ordered = Boolean(orderedMatch);
@@ -256,7 +249,6 @@ export function SafeMarkdown({ content, className = '' }: { content: string; cla
       continue;
     }
 
-    // Paragraph
     const paraLines: string[] = [];
     while (
       i < lines.length &&
@@ -270,7 +262,7 @@ export function SafeMarkdown({ content, className = '' }: { content: string; cla
       i++;
     }
     blocks.push(
-      <p key={key++} className="my-1.5 text-[13px] leading-relaxed text-zinc-200 whitespace-pre-wrap break-words">
+      <p key={key++} className="my-1.5 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-zinc-200">
         {renderInline(paraLines.join('\n'))}
       </p>
     );
