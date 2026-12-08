@@ -16,6 +16,21 @@
   "antigravity": {
     "modelLabel": "Gemini 4 Neon"
   },
+  "claude": {
+    "bin": "claude",
+    "modelLabel": "Claude Code",
+    "timeoutSec": 900,
+    "extraArgs": [],
+    "enabled": true
+  },
+  "gemini": {
+    "bin": "gemini",
+    "modelLabel": "Gemini CLI",
+    "timeoutSec": 900,
+    "extraArgs": [],
+    "enabled": true
+  },
+  "customAdapters": [],
   "concurrency": {
     "codex": 2,
     "dsh": 4

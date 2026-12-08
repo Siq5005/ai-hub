@@ -2,8 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
+import { ADAPTER_MODES, getAdapterDescriptor, getCustomAdapterArgs } from './adapters.mjs';
 import { getEnhancedPath, probeBinary } from './config.mjs';
-import { buildSafeChildEnv, redactSecrets, validateExtraArgs } from './security.mjs';
+import { buildSafeChildEnv, isValidSessionId, redactSecrets, validateExtraArgs } from './security.mjs';
 import { collectDshSessionUsage } from './usage-collectors.mjs';
 
 export { validateExtraArgs } from './security.mjs';
@@ -61,6 +62,10 @@ function countBlockingFindings(text) {
   if (!text) return 0;
   const matches = text.match(/\[BLOCKING\]/gi);
   return matches ? matches.length : 0;
+}
+
+export function isCodexThreadId(value) {
+  return isValidSessionId(value);
 }
 
 function recordCodexUsage(db, runId, totals, usage) {
@@ -122,6 +127,247 @@ export function killRun(db, runId) {
     return { killed: true, liveProcess: false };
   }
   return { killed: false, liveProcess: false };
+}
+
+function adapterArgv(descriptor, mode, prompt, resumeSessionId, extraArgs) {
+  if (descriptor.id === 'claude') {
+    return ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode',
+      mode === 'exec' ? 'acceptEdits' : 'plan', ...(resumeSessionId ? ['--resume', resumeSessionId] : []),
+      ...extraArgs, ...(prompt.startsWith('-') ? ['--'] : []), prompt];
+  }
+  if (descriptor.id === 'gemini') {
+    const promptArg = prompt.startsWith('-') ? [`--prompt=${prompt}`] : ['-p', prompt];
+    return [...promptArg, '--output-format', 'stream-json', ...(mode === 'exec' ? ['--yolo'] : []), ...extraArgs];
+  }
+  const args = getCustomAdapterArgs(descriptor, mode);
+  return args.includes('{{prompt}}') ? args.map((arg) => arg === '{{prompt}}' ? prompt : arg) : [...args, prompt];
+}
+
+function sumTokens(...values) {
+  const counts = values.filter((value) => Number.isSafeInteger(value) && value >= 0);
+  const sum = counts.reduce((total, count) => total + count, 0);
+  return counts.length && Number.isSafeInteger(sum) ? sum : undefined;
+}
+
+function geminiUsage(event) {
+  const stats = event.stats ?? event.usage;
+  const models = Object.values(stats?.models ?? {}).map((model) => model?.tokens ?? model);
+  return [
+    sumTokens(stats?.input_tokens ?? stats?.input) ??
+      sumTokens(...models.map((tokens) => tokens?.prompt ?? tokens?.input ?? tokens?.input_tokens)),
+    sumTokens(stats?.output_tokens ?? stats?.output) ??
+      sumTokens(...models.map((tokens) => tokens?.candidates ?? tokens?.output ?? tokens?.output_tokens)),
+  ];
+}
+
+function adapterOutput(db, runId, descriptor, log, redact) {
+  const plain = [];
+  const messages = [];
+  const claudeTurns = new Map();
+  let result = '';
+  let error = '';
+  let threadId;
+
+  return {
+    read(line) {
+      let event;
+      if (!descriptor.isCustom) {
+        try { event = JSON.parse(line); } catch { /* Plain-text stdout. */ }
+      }
+      if (!event || typeof event.type !== 'string') {
+        plain.push(line);
+        if (line.trim()) log('stdout', line);
+        return;
+      }
+
+      if (descriptor.supportsResume && !threadId && isValidSessionId(event.session_id) &&
+          redact(event.session_id) === event.session_id) {
+        threadId = event.session_id;
+        db.updateRunThreadId(runId, threadId);
+      }
+      if (descriptor.id === 'claude') {
+        const message = event.type === 'assistant' ? event.message : undefined;
+        if (Array.isArray(message?.content)) {
+          const text = message.content.filter((block) => block?.type === 'text' && typeof block.text === 'string')
+            .map((block) => block.text).join('\n');
+          if (text) messages.push(text);
+        }
+        const usage = event.usage ?? message?.usage;
+        if (usage) {
+          const counts = [
+            sumTokens(usage.input_tokens, usage.cache_read_input_tokens, usage.cache_creation_input_tokens),
+            sumTokens(usage.output_tokens),
+          ];
+          if (event.type === 'assistant') {
+            claudeTurns.set(message?.id ?? Symbol(), counts);
+            db.updateRunTokens(runId, ...[0, 1].map((index) =>
+              sumTokens(...Array.from(claudeTurns.values(), (turn) => turn[index]))));
+          } else {
+            db.updateRunTokens(runId, ...counts);
+          }
+        }
+      } else {
+        if (event.type === 'message' && event.role === 'assistant' && typeof event.content === 'string') {
+          messages.push(event.delta ? event.content : (messages.length ? '\n' : '') + event.content);
+        }
+        db.updateRunTokens(runId, ...geminiUsage(event));
+      }
+
+      if (event.type === 'result' && typeof event.result === 'string') result = event.result;
+      if (event.is_error === true || event.status === 'error' || event.type === 'error') {
+        error = event.error?.message || (typeof event.error === 'string' && event.error) ||
+          (typeof event.message === 'string' && event.message) || result || 'CLI reported an error';
+      }
+      // Stream event types without logging partial assistant text or arbitrary JSON fields.
+      log('event', `[${event.type}]`);
+    },
+    output() {
+      const separator = descriptor.id === 'claude' ? '\n\n' : '';
+      return redact(result.trim() || messages.join(separator).trim() || plain.join('\n').trim());
+    },
+    error: () => redact(error),
+  };
+}
+
+async function readCliLines(stream, onLine) {
+  stream.setEncoding('utf8');
+  let remainder = '';
+  for await (const chunk of stream) {
+    const lines = (remainder + chunk).split('\n');
+    remainder = lines.pop();
+    for (const line of lines) onLine(line.replace(/\r$/, ''));
+  }
+  if (remainder) onLine(remainder.replace(/\r$/, ''));
+}
+
+export async function runAdapterCli(db, config, cliInfo, {
+  adapterId, mode = 'plan', title, prompt, workdir, resumeSessionId, timeoutSec, extraArgs,
+  onOutput, onRunCreated, onFinished, signal, descriptor = getAdapterDescriptor(adapterId, config), source,
+}) {
+  workdir = resolveWorkdir(workdir);
+  if (typeof prompt !== 'string' || !prompt.trim() || prompt.includes('\0')) throw new Error('prompt is required and must not contain NUL');
+  if (!descriptor || descriptor.id !== adapterId || descriptor.kind !== 'cli' || descriptor.enabled === false ||
+      (!descriptor.isCustom && adapterId !== 'claude' && adapterId !== 'gemini')) {
+    throw new Error(`Unsupported CLI adapter: ${adapterId}`);
+  }
+  if (!ADAPTER_MODES.includes(mode) || !descriptor.capabilities.includes(mode)) {
+    throw new Error(`${adapterId} does not support this mode`);
+  }
+  const argv = adapterArgv(descriptor, mode, prompt, resumeSessionId,
+    validateExtraArgs(adapterId, extraArgs === undefined ? config?.[adapterId]?.extraArgs : extraArgs));
+  if (resumeSessionId !== undefined && (!descriptor.supportsResume || !isValidSessionId(resumeSessionId))) {
+    throw new Error(`Invalid or unsupported resume_session_id for ${adapterId}`);
+  }
+  const timeout = timeoutSec === undefined ? descriptor.timeoutSec ?? 900 : timeoutSec;
+  if (!Number.isFinite(timeout) || timeout <= 0 || timeout * 1000 > 2 ** 31 - 1) {
+    throw new Error('timeout_sec must be a positive number within the timer range');
+  }
+  const enhancedPath = getEnhancedPath(config?.extraPaths);
+  const env = buildSafeChildEnv(descriptor, enhancedPath);
+  const secretValues = Object.entries(env).filter(([key, value]) => value.length >= 6 &&
+    /(?:^|_)(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIALS)$/.test(key)).map(([, value]) => value);
+  const redactEnv = (text) => secretValues.reduce((safe, secret) => safe.replaceAll(secret, '[REDACTED]'), String(text ?? ''));
+  const redact = (text) => redactSecrets(redactEnv(text));
+  const probe = cliInfo ?? probeBinary(descriptor.bin, enhancedPath);
+  const isDemo = Boolean(config?.demoMode && !probe.found);
+  db.upsertCliAgent(descriptor);
+  const run = db.createRun({
+    agentId: adapterId, action: 'adapter_run', title: redact(title || `${descriptor.name} ${mode}`),
+    prompt: redact(prompt), workdir, executionKind: isDemo ? 'demo' : 'cli', source,
+  });
+
+  let child;
+  let timer;
+  let forceKill;
+  let stopped;
+  const log = (stream, line) => {
+    const safe = db.appendLog(run.id, stream, redactEnv(line));
+    if (safe) onOutput?.(safe, stream);
+  };
+  const stop = (status) => {
+    if (stopped) return;
+    stopped = status;
+    if (child) {
+      killProcessTree(child, 'SIGTERM');
+      forceKill = setTimeout(() => killProcessTree(child, 'SIGKILL'), 1500);
+    }
+  };
+  const cancel = () => stop('cancelled');
+  activeProcesses.set(run.id, { cancel });
+  signal?.addEventListener('abort', cancel, { once: true });
+  const parsed = adapterOutput(db, run.id, descriptor, log, redact);
+  const stderr = [];
+  let exitCode = 0;
+  let outputText = '';
+  let errorText = '';
+  try {
+    onRunCreated?.(run);
+    if (signal?.aborted) cancel();
+    timer = setTimeout(() => stop('timeout'), timeout * 1000);
+    if (!stopped && isDemo) {
+      log('system', `[Demo] Starting ${descriptor.name} (${mode})`);
+      await sleep(25);
+      if (!stopped) {
+        if (descriptor.supportsResume) db.updateRunThreadId(run.id, resumeSessionId || `demo_ses_${run.id}`);
+        log('event', '[Demo] Analyzing the workspace and generating a report');
+        db.updateRunTokens(run.id, 480, 160);
+        outputText = `## ${descriptor.name} demo report\n\n- Mode: ${mode}\n- Workspace analysis and validation steps simulated.`;
+        log('stdout', outputText);
+      }
+    } else if (!stopped && !probe.found) {
+      exitCode = 127;
+      errorText = redact(`CLI executable not found for ${descriptor.name}: ${descriptor.bin}`);
+      log('system', errorText);
+    } else if (!stopped) {
+      child = spawn(probe.resolvedBin ?? probe.resolvedPath, argv, {
+        cwd: workdir, env, shell: false, stdio: ['ignore', 'pipe', 'pipe'], detached: true,
+      });
+      const closed = new Promise((resolve) => {
+        child.once('error', (err) => { errorText = redact(err.message); });
+        child.once('close', (code) => resolve(code ?? 1));
+      });
+      const readError = (err) => {
+        errorText = redact(err.message);
+        stop('failed');
+      };
+      [exitCode] = await Promise.all([closed,
+        readCliLines(child.stdout, parsed.read).catch(readError),
+        readCliLines(child.stderr, (line) => {
+          stderr.push(line);
+          if (line.trim()) log('stderr', line);
+        }).catch(readError),
+      ]);
+      outputText = parsed.output();
+      errorText ||= parsed.error();
+      if (errorText && exitCode === 0) exitCode = 1;
+      if (!errorText && exitCode !== 0) errorText = redact(stderr.join('\n').trim());
+    }
+  } catch (err) {
+    exitCode = 1;
+    errorText = redact(err.message);
+  } finally {
+    clearTimeout(timer);
+    if (forceKill) {
+      clearTimeout(forceKill);
+      killProcessTree(child, 'SIGKILL');
+    }
+    signal?.removeEventListener('abort', cancel);
+    activeProcesses.delete(run.id);
+  }
+
+  const status = stopped ?? (exitCode === 0 ? 'succeeded' : 'failed');
+  if (status === 'cancelled') exitCode = -15;
+  if (status === 'timeout') exitCode = -1;
+  const summary = status === 'cancelled' ? 'Run cancelled'
+    : status === 'timeout' ? `Run timed out after ${timeout}s`
+      : makeSummary(errorText || outputText, `${descriptor.name} ${status}`);
+  const finished = db.finishRun(run.id, {
+    status, exitCode, summary: redact(summary), outputText: redact(outputText),
+    errorText: status === 'failed' || status === 'timeout' ? errorText.slice(0, 2000) : '',
+    readonlyOk: isDemo ? mode !== 'exec' : null,
+  });
+  onFinished?.(finished);
+  return finished;
 }
 
 export async function runDshInspect({
@@ -236,6 +482,7 @@ export async function runDshInspect({
     let errPartial = '';
     let timedOut = false;
     let cancelled = false;
+    let spawnFailed = false;
 
     activeProcesses.set(run.id, {
       cancel: () => {
@@ -276,7 +523,8 @@ export async function runDshInspect({
       }
     });
 
-    child.on('error', (err) => {
+    child.once('error', (err) => {
+      spawnFailed = true;
       clearTimeout(timer);
       activeProcesses.delete(run.id);
       db.appendLog(run.id, 'system', `启动失败: ${err.message}`);
@@ -291,7 +539,8 @@ export async function runDshInspect({
       );
     });
 
-    child.on('close', (code) => {
+    child.once('close', (code) => {
+      if (spawnFailed) return;
       const finishedAt = Date.now();
       clearTimeout(timer);
       activeProcesses.delete(run.id);
@@ -476,11 +725,10 @@ export async function runCodex({
     let errPartial = '';
     const usageTotals = {};
     let lastAgentMsg = '';
-    let threadId = isResume ? String(resumeSessionId).trim() : '';
+    let threadId = '';
     let timedOut = false;
     let cancelled = false;
-
-    if (threadId) db.updateRunThreadId(run.id, threadId);
+    let spawnFailed = false;
 
     activeProcesses.set(run.id, {
       cancel: () => {
@@ -505,8 +753,8 @@ export async function runCodex({
       try {
         const evt = JSON.parse(trimmed);
         const foundTid = evt.thread_id || evt.thread?.id || evt.session_id;
-        if (foundTid && !threadId) {
-          threadId = String(foundTid);
+        if (!threadId && isCodexThreadId(foundTid)) {
+          threadId = foundTid;
           db.updateRunThreadId(run.id, threadId);
         }
         recordCodexUsage(db, run.id, usageTotals, evt.usage);
@@ -544,7 +792,8 @@ export async function runCodex({
       }
     });
 
-    child.on('error', (err) => {
+    child.once('error', (err) => {
+      spawnFailed = true;
       clearTimeout(timer);
       activeProcesses.delete(run.id);
       db.appendLog(run.id, 'system', `启动 Codex 失败: ${err.message}`);
@@ -558,7 +807,8 @@ export async function runCodex({
       );
     });
 
-    child.on('close', (code) => {
+    child.once('close', (code) => {
+      if (spawnFailed) return;
       clearTimeout(timer);
       activeProcesses.delete(run.id);
       if (outPartial.trim()) handleJsonlLine(outPartial);
@@ -610,6 +860,7 @@ export async function runCodexReview({
   baseBranch = '',
   commitSha = '',
   targetPaths = [],
+  resumeSessionId = '',
   blindMode = false,
   highRisk = false,
   timeoutSec,
@@ -618,6 +869,7 @@ export async function runCodexReview({
   source,
 }) {
   workdir = resolveWorkdir(workdir);
+  const resumeId = blindMode ? '' : String(resumeSessionId ?? '').trim();
   const extraArgs = validateExtraArgs('codex', config.codex.extraArgs);
   const isFileReview = scope === 'files' || (Array.isArray(targetPaths) && targetPaths.length > 0);
   const effectiveTimeout = Number(timeoutSec) || config.codex.planTimeoutSec || 600;
@@ -682,6 +934,10 @@ export async function runCodexReview({
     Array.isArray(targetPaths) && targetPaths.length > 0
       ? `\n重点评审目标（请逐一通读核查）：\n${targetPaths.map((p) => `- ${p}`).join('\n')}`
       : '';
+  const resumeScope = resumeId && !isFileReview
+    ? scope === 'base' && baseBranch ? `评审相对于基线 ${baseBranch} 的变更。`
+      : scope === 'commit' && commitSha ? `评审提交 ${commitSha} 的变更。` : '评审工作区的未提交变更。'
+    : '';
   const reviewPrompt = [
     blindMode
       ? '【双盲独立评审模式（严格只读，互相不可见，严禁修改任何文件）】你正在与另一位独立评审者并行盲审同一对象，双方互不可见彼此的审查过程与结论。请完全基于源码/文档客观事实独立判断，输出你自己的完整评审清单。'
@@ -696,6 +952,7 @@ export async function runCodexReview({
     '对每条问题请附带精确文件路径/章节与行号、复现链路或客观依据，以及建议补充的「机械检查/守卫测试」以防同类错误再犯。',
     '最后一行明确输出结论：PASS 或 BLOCKED。',
     targetHint,
+    resumeScope,
     prompt ? `\n评审范围与背景：\n${prompt}` : '',
   ]
     .filter(Boolean)
@@ -703,13 +960,14 @@ export async function runCodexReview({
 
   let args;
   let logCmd;
-  if (isFileReview) {
+  if (resumeId || isFileReview) {
     args = [
       'exec',
       '-C',
       workdir,
       '--sandbox',
       'read-only',
+      ...(resumeId ? ['resume'] : []),
       '--skip-git-repo-check',
       '--json',
       '-o',
@@ -717,7 +975,7 @@ export async function runCodexReview({
       '-c',
       `model_reasoning_effort="${highRisk ? 'xhigh' : 'high'}"`,
     ];
-    logCmd = `${probe.resolvedPath} exec -C ${workdir} --sandbox read-only --skip-git-repo-check --json (files/${blindMode ? 'blind' : 'review'}/${highRisk ? 'xhigh' : 'high'})`;
+    logCmd = `${probe.resolvedPath} exec -C ${workdir} --sandbox read-only ${resumeId ? 'resume ' : ''}--skip-git-repo-check --json (${isFileReview ? 'files' : scope}/${blindMode ? 'blind' : 'review'}/${highRisk ? 'xhigh' : 'high'})`;
   } else {
     args = ['exec', '--sandbox', 'read-only', 'review', '--skip-git-repo-check', '--json', '-o', outFile];
     if (scope === 'base' && baseBranch) {
@@ -730,7 +988,9 @@ export async function runCodexReview({
     args.push('-c', `model_reasoning_effort="${highRisk ? 'xhigh' : 'high'}"`);
     logCmd = `${probe.resolvedPath} exec review --json ${scope === 'base' ? `--base ${baseBranch}` : scope === 'commit' ? `--commit ${commitSha}` : '--uncommitted'} (${blindMode ? 'blind/' : ''}${highRisk ? 'xhigh' : 'high'})`;
   }
-  args.push(...extraArgs, '--', reviewPrompt);
+  args.push(...extraArgs, '--');
+  if (resumeId) args.push(resumeId);
+  args.push(reviewPrompt);
 
   db.appendLog(run.id, 'system', `执行: ${logCmd}`);
 
@@ -751,6 +1011,7 @@ export async function runCodexReview({
     let threadId = '';
     let timedOut = false;
     let cancelled = false;
+    let spawnFailed = false;
 
     activeProcesses.set(run.id, {
       cancel: () => {
@@ -775,8 +1036,8 @@ export async function runCodexReview({
       try {
         const evt = JSON.parse(trimmed);
         const foundTid = evt.thread_id || evt.thread?.id || evt.session_id;
-        if (foundTid && !threadId) {
-          threadId = String(foundTid);
+        if (!threadId && isCodexThreadId(foundTid)) {
+          threadId = foundTid;
           db.updateRunThreadId(run.id, threadId);
         }
         recordCodexUsage(db, run.id, usageTotals, evt.usage);
@@ -814,7 +1075,8 @@ export async function runCodexReview({
       }
     });
 
-    child.on('error', (err) => {
+    child.once('error', (err) => {
+      spawnFailed = true;
       clearTimeout(timer);
       activeProcesses.delete(run.id);
       db.appendLog(run.id, 'system', `启动 Codex Review 失败: ${err.message}`);
@@ -829,7 +1091,8 @@ export async function runCodexReview({
       );
     });
 
-    child.on('close', (code) => {
+    child.once('close', (code) => {
+      if (spawnFailed) return;
       clearTimeout(timer);
       activeProcesses.delete(run.id);
       if (outPartial.trim()) handleJsonlLine(outPartial);

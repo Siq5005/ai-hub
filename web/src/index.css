@@ -1,0 +1,326 @@
+@import "tailwindcss";
+
+@layer base {
+  /* Default: OxideTerm Native Neutral Dark (true obsidian/carbon, zero navy-blue mud) */
+  :root,
+  [data-theme="dark"] {
+    color-scheme: dark;
+    --bg-app: #09090b;
+    --bg-pane: #111113;
+    --bg-pane-header: #141417;
+    --bg-surface: #18181c;
+    --bg-surface-2: #202026;
+    --bg-input: #0d0d10;
+    --bg-code: #0b0b0e;
+    --bg-user-bubble: #222228;
+    --fg-user-bubble: #f4f4f5;
+    --border-user-bubble: rgba(255, 255, 255, 0.12);
+
+    --border-subtle: rgba(255, 255, 255, 0.08);
+    --border-strong: rgba(255, 255, 255, 0.15);
+
+    --text-primary: #f4f4f5;
+    --text-secondary: #a1a1aa;
+    --text-muted: #71717a;
+
+    --accent-soft: rgba(96, 165, 250, 0.13);
+    --accent-border: rgba(96, 165, 250, 0.34);
+    --accent-text: #93c5fd;
+    --accent-solid: #3b82f6;
+
+    --btn-pri-bg: #f4f4f5;
+    --btn-pri-hover: #ffffff;
+    --btn-pri-fg: #09090b;
+
+    --badge-ok-bg: rgba(16, 185, 129, 0.13);
+    --badge-ok-border: rgba(16, 185, 129, 0.32);
+    --badge-ok-fg: #6ee7b7;
+
+    --badge-run-bg: rgba(56, 189, 248, 0.13);
+    --badge-run-border: rgba(56, 189, 248, 0.34);
+    --badge-run-fg: #7dd3fc;
+
+    --badge-warn-bg: rgba(245, 158, 11, 0.13);
+    --badge-warn-border: rgba(245, 158, 11, 0.32);
+    --badge-warn-fg: #fcd34d;
+
+    --badge-err-bg: rgba(244, 63, 94, 0.14);
+    --badge-err-border: rgba(244, 63, 94, 0.34);
+    --badge-err-fg: #fda4af;
+
+    --trace-bg: #151519;
+    --trace-item-bg: rgba(255, 255, 255, 0.045);
+    --trace-border: rgba(255, 255, 255, 0.08);
+    --trace-k: #8e8e98;
+    --trace-v: #f4f4f5;
+
+    --shadow-pane: 0 8px 28px rgba(0, 0, 0, 0.42);
+    --shadow-card: 0 2px 10px rgba(0, 0, 0, 0.24);
+    --backdrop-blur: none;
+
+    --diff-add-bg: rgba(16, 185, 129, 0.13);
+    --diff-add-fg: #6ee7b7;
+    --diff-del-bg: rgba(244, 63, 94, 0.13);
+    --diff-del-fg: #fda4af;
+    --diff-hunk-bg: rgba(96, 165, 250, 0.12);
+    --diff-hunk-fg: #93c5fd;
+
+    --scroll-thumb: rgba(255, 255, 255, 0.14);
+    --scroll-thumb-hover: rgba(255, 255, 255, 0.28);
+
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  }
+
+  /* Optional 1-click Light Mode: Inspired by ICT 智办工作台 frosted floating cards */
+  [data-theme="light"] {
+    color-scheme: light;
+    --bg-app:
+      radial-gradient(1200px 600px at 8% -10%, #dce7ff 0%, transparent 60%),
+      radial-gradient(900px 520px at 92% 0%, #e5efff 0%, transparent 55%),
+      linear-gradient(135deg, #eaf1ff 0%, #f5f8ff 48%, #e9f2ff 100%);
+    --bg-pane: rgba(255, 255, 255, 0.78);
+    --bg-pane-header: rgba(255, 255, 255, 0.72);
+    --bg-surface: #ffffff;
+    --bg-surface-2: #f1f5fe;
+    --bg-input: #ffffff;
+    --bg-code: #f5f8ff;
+    --bg-user-bubble: linear-gradient(135deg, #2f55d4, #4f73f8);
+    --fg-user-bubble: #ffffff;
+    --border-user-bubble: transparent;
+
+    --border-subtle: rgba(30, 58, 120, 0.1);
+    --border-strong: rgba(30, 58, 120, 0.18);
+
+    --text-primary: #182743;
+    --text-secondary: #475874;
+    --text-muted: #7b8797;
+
+    --accent-soft: #e8f0ff;
+    --accent-border: rgba(79, 115, 240, 0.32);
+    --accent-text: #2f55d4;
+    --accent-solid: #3b5bdb;
+
+    --btn-pri-bg: linear-gradient(135deg, #4f73f8, #3b5bdb);
+    --btn-pri-hover: linear-gradient(135deg, #4366eb, #3350c9);
+    --btn-pri-fg: #ffffff;
+
+    --badge-ok-bg: #ecfdf3;
+    --badge-ok-border: #bbf7d0;
+    --badge-ok-fg: #15803d;
+
+    --badge-run-bg: #eff6ff;
+    --badge-run-border: #bfdbfe;
+    --badge-run-fg: #1d4ed8;
+
+    --badge-warn-bg: #fffbeb;
+    --badge-warn-border: #fde68a;
+    --badge-warn-fg: #b45309;
+
+    --badge-err-bg: #fff1f2;
+    --badge-err-border: #fecdd3;
+    --badge-err-fg: #be123c;
+
+    --trace-bg: #14213d;
+    --trace-item-bg: rgba(255, 255, 255, 0.08);
+    --trace-border: #24365c;
+    --trace-k: #9cb0d1;
+    --trace-v: #ffffff;
+
+    --shadow-pane: 0 10px 32px rgba(70, 105, 190, 0.1);
+    --shadow-card: 0 4px 16px rgba(70, 100, 180, 0.07);
+    --backdrop-blur: blur(12px);
+
+    --diff-add-bg: #ecfdf5;
+    --diff-add-fg: #047857;
+    --diff-del-bg: #fff1f2;
+    --diff-del-fg: #be123c;
+    --diff-hunk-bg: #eef2ff;
+    --diff-hunk-fg: #3730a3;
+
+    --scroll-thumb: rgba(70, 105, 190, 0.22);
+    --scroll-thumb-hover: rgba(70, 105, 190, 0.4);
+
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  }
+
+  * {
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC", "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+    background: var(--bg-app);
+    color: var(--text-primary);
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  ::selection {
+    background: var(--accent-soft);
+    color: var(--text-primary);
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Native Desktop Floating Pane */
+.ui-pane {
+  background: var(--bg-pane);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-pane);
+  backdrop-filter: var(--backdrop-blur);
+  -webkit-backdrop-filter: var(--backdrop-blur);
+}
+
+.ui-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--shadow-card);
+}
+
+.ui-btn-primary {
+  background: var(--btn-pri-bg);
+  color: var(--btn-pri-fg);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .ui-btn-primary:hover:not(:disabled) {
+    background: var(--btn-pri-hover);
+  }
+  .ui-hover-surface:hover {
+    background: var(--bg-surface-2);
+  }
+  .ui-hover-border:hover {
+    border-color: var(--border-strong);
+  }
+}
+
+/* Tactile Press & Clean Transitions (exact properties, never `all`) */
+.ui-btn {
+  transition:
+    transform 140ms var(--ease-out),
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    opacity 140ms ease;
+}
+
+.ui-btn:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* Origin-aware Popover & Modal Entrances (start from scale(0.96), never scale(0)) */
+.ui-popover {
+  transform-origin: bottom left;
+  opacity: 1;
+  transform: scale(1) translateY(0);
+  transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
+
+  @starting-style {
+    opacity: 0;
+    transform: scale(0.96) translateY(4px);
+  }
+}
+
+.ui-modal {
+  transform-origin: center;
+  opacity: 1;
+  transform: scale(1);
+  transition: opacity 200ms var(--ease-out), transform 200ms var(--ease-out);
+
+  @starting-style {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
+/* Interruptible Toast via CSS transition + @starting-style */
+.ui-toast {
+  opacity: 1;
+  transform: translateY(0);
+  transition: opacity 220ms var(--ease-out), transform 220ms var(--ease-out);
+
+  @starting-style {
+    opacity: 0;
+    transform: translateY(100%);
+  }
+}
+
+/* Agent Trace Drawer */
+.ui-trace-drawer {
+  background: var(--trace-bg);
+  border-bottom: 1px solid var(--trace-border);
+  color: var(--trace-v);
+}
+
+.ui-trace-cell {
+  background: var(--trace-item-bg);
+}
+
+/* Subtle Slim Scrollbars */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb);
+  border-radius: 99px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scroll-thumb-hover);
+}
+
+@keyframes subtle-pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.animate-live-dot {
+  animation: subtle-pulse 1.8s ease-in-out infinite;
+}
+
+@keyframes dash-flow {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+.topo-edge-active {
+  stroke-dasharray: 6 6;
+  animation: dash-flow 1.2s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-btn:active:not(:disabled) {
+    transform: none;
+  }
+  .ui-popover,
+  .ui-modal,
+  .ui-toast {
+    transition: opacity 150ms ease;
+    transform: none;
+  }
+  .topo-edge-active {
+    animation: none;
+  }
+}
