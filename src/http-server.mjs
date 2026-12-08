@@ -5,7 +5,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { getAdapterDescriptors, PERSONA_PRESETS } from './adapters.mjs';
 import { ConfigError, probeAllClis, saveConfig } from './config.mjs';
 import { createDispatcher, DispatchError } from './dispatch.mjs';
-import { ConflictError, ContractInputError, USAGE_WINDOWS } from './db.mjs';
+import { ConflictError, ContractInputError, SessionInputError, USAGE_WINDOWS } from './db.mjs';
 import { killRun } from './runners.mjs';
 import { APP_VERSION } from './version.mjs';
 
@@ -105,7 +105,8 @@ function eventData(name, payload) {
   return `event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`;
 }
 
-export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboardHtmlPath, dispatch = createDispatcher({ db, getConfig }) }) {
+export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboardHtmlPath,
+  dispatch = createDispatcher({ db, getConfig }), cancelJob = (id) => db.cancelAgentJob(id) }) {
   const sseClients = new Set();
   const requestedPort = getConfig().httpPort || 19889;
   let port = requestedPort;
@@ -246,9 +247,55 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
         return;
       }
 
+      const conversationRoute = pathname.match(/^\/api\/v3\/conversations\/([^/]+)(?:\/(turns|events))?$/);
+      const jobRoute = pathname.match(/^\/api\/v3\/jobs\/([^/]+)\/cancel$/);
+      if (req.method === 'GET') {
+        if (pathname === '/api/v3/workspaces') {
+          return sendJson(res, 200, { workspaces: db.listWorkspaces() });
+        }
+        if (pathname === '/api/v3/conversations') {
+          const archived = searchParams.get('include_archived');
+          if (archived !== null && !['0', '1', 'true', 'false'].includes(archived)) {
+            throw new SessionInputError('Invalid include_archived query parameter');
+          }
+          return sendJson(res, 200, { conversations: db.listConversations({
+            workspace_id: searchParams.get('workspace_id') ?? undefined,
+            include_archived: archived === '1' || archived === 'true',
+          }) });
+        }
+        if (conversationRoute && conversationRoute[2] !== 'turns') {
+          const id = decodeURIComponent(conversationRoute[1]);
+          if (conversationRoute[2] === 'events') {
+            const cursor = searchParams.get('after_seq') ?? '0';
+            if (!/^\d+$/.test(cursor)) throw new SessionInputError('Invalid after_seq query parameter');
+            const events = db.listConversationEvents(id, { afterSeq: Number(cursor) });
+            return sendJson(res, 200, { events });
+          }
+          const detail = db.getConversation(id);
+          if (!detail) throw new SessionInputError('Conversation not found', 404);
+          return sendJson(res, 200, detail);
+        }
+      }
+
       if (req.method === 'POST' && pathname.startsWith('/api/')) {
         const body = await readJsonBody(req, res);
         if (body === undefined) return;
+        if (pathname === '/api/v3/workspaces') {
+          return sendJson(res, 200, { workspace: db.upsertWorkspace(body) });
+        }
+        if (pathname === '/api/v3/conversations') {
+          return sendJson(res, 201, { conversation: db.createConversation(body) });
+        }
+        if (conversationRoute?.[2] === 'turns') {
+          if (!body || typeof body !== 'object' || Array.isArray(body)) {
+            throw new SessionInputError('Input must be an object');
+          }
+          const result = db.submitTurn({ ...body, conversation_id: decodeURIComponent(conversationRoute[1]) });
+          return sendJson(res, result.duplicate ? 200 : 201, result);
+        }
+        if (jobRoute) {
+          return sendJson(res, 200, { job: await cancelJob(decodeURIComponent(jobRoute[1])) });
+        }
         if (pathname === '/api/contracts') {
           return sendJson(res, 200, { contract: db.upsertContract(body) });
         }
@@ -288,7 +335,7 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
     } catch (err) {
       if (res.destroyed || res.headersSent) return;
       if (err instanceof ConflictError) return sendJson(res, err.status, { error: err.message, code: err.code });
-      const status = err instanceof DispatchError || err instanceof ContractInputError
+      const status = err instanceof DispatchError || err instanceof ContractInputError || err instanceof SessionInputError
         ? err.status : err instanceof ConfigError || err instanceof URIError ? 400 : 500;
       sendJson(res, status, { error: err?.message || String(err) });
     }
@@ -298,7 +345,7 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
     const listen = () => server.listen(port, '127.0.0.1');
     const skipped = (err) => {
       process.stderr.write(`[ai-hub] HTTP telemetry server skipped on port ${port}: ${err.message}\n`);
-      resolve({ server: null, port: null, close: () => {} });
+      resolve({ server: null, port: null, error: `HTTP startup failed on port ${port}: ${err.message}`, close: () => {} });
     };
     const onBindError = (err) => {
       if (err.code === 'EADDRINUSE' && port < Math.min(requestedPort + 5, 65535)) {
@@ -345,7 +392,9 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
           pendingLogs = [];
           for (const res of sseClients) res.end();
           sseClients.clear();
-          server.close();
+          const closed = new Promise((resolveClose) => server.close(resolveClose));
+          server.closeAllConnections();
+          return closed;
         },
       });
     });

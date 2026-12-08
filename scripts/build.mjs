@@ -13,9 +13,10 @@ export const SERVER_FILES = fs.readdirSync(SRC, { withFileTypes: true })
   .filter((file) => file.isFile() && file.name.endsWith('.mjs'))
   .map((file) => file.name);
 export const PLUGIN_DIST_FILES = [...SERVER_FILES, 'dashboard.html'];
+export const REQUIRED_SERVER_FILES = ['adapters.mjs', 'usage-collectors.mjs', 'ipc.mjs', 'core-daemon.mjs'];
 
 async function build() {
-  for (const file of ['adapters.mjs', 'usage-collectors.mjs']) {
+  for (const file of REQUIRED_SERVER_FILES) {
     if (!SERVER_FILES.includes(file)) throw new Error(`${file} is required in both server bundles`);
   }
   for (const file of ['package.json', 'plugin/plugin.json']) {

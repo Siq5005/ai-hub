@@ -1,7 +1,7 @@
 {
   "name": "ai-hub",
   "displayName": "AI 三家数据中台",
-  "version": "2.0.0",
+  "version": "3.0.0-alpha.1",
   "description": "Multi-CLI AI Orchestrator and real-time data hub for Antigravity orchestration and frontend work, Codex backend planning, execution and L2 review, and DSH read-only L1 inspection.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

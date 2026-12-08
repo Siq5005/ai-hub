@@ -1,14 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PLUGIN_DIST_FILES } from './build.mjs';
+import { PLUGIN_DIST_FILES, REQUIRED_SERVER_FILES } from './build.mjs';
 import { APP_VERSION } from '../src/version.mjs';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
 const requiredFiles = ['.gitignore', 'LICENSE', 'config.example.json', 'README.md'];
 const ignoredDirs = new Set(['node_modules', 'dist', 'build-plugin', '.git']);
 const scanRoots = [
-  'src', 'plugin', 'scripts', 'test', 'package.json', 'package-lock.json',
+  'bin', 'src', 'plugin', 'scripts', 'test', 'package.json', 'package-lock.json',
   'README.zh-CN.md', 'CONTRIBUTING.md', ...requiredFiles,
 ];
 const personalPath = /\/(?:Users|home)\/[A-Za-z0-9._-]+\//;
@@ -42,16 +42,34 @@ try {
     const { version } = JSON.parse(fs.readFileSync(path.join(root, file), 'utf8'));
     if (version !== APP_VERSION) problems.push(`${file}: version must equal APP_VERSION (${APP_VERSION})`);
   }
+  const pkg = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'));
+  const cli = path.join(root, 'bin', 'ai-hub.mjs');
+  if (pkg.bin?.['ai-hub'] !== './bin/ai-hub.mjs' || !pkg.files?.includes('bin/')
+      || !(fs.statSync(cli, { throwIfNoEntry: false })?.mode & 0o111)) {
+    problems.push('bin/ai-hub.mjs: executable npm entry point is missing');
+  }
+  const lockPath = path.join(root, 'package-lock.json');
+  const lock = fs.existsSync(lockPath) && JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  if (lock?.version !== APP_VERSION || lock?.packages?.['']?.version !== APP_VERSION) {
+    problems.push(`package-lock.json: version must equal APP_VERSION (${APP_VERSION})`);
+  }
+  const skill = 'plugin/skills/ai-hub-orchestrator/SKILL.md';
+  if (!fs.readFileSync(path.join(root, skill), 'utf8').split('\n')
+    .some((line) => line.startsWith('# ') && line.includes(`v${APP_VERSION} `))) {
+    problems.push(`${skill}: version must equal APP_VERSION (${APP_VERSION})`);
+  }
   for (const file of requiredFiles) {
     if (!fs.statSync(path.join(root, file), { throwIfNoEntry: false })?.isFile()) {
       problems.push(`${file}: required release file is missing`);
     }
   }
   for (const file of scanRoots) scan(file, problems);
-  for (const file of PLUGIN_DIST_FILES) {
-    const artifact = path.join('build-plugin', 'dist', file);
-    if (!fs.statSync(path.join(root, artifact), { throwIfNoEntry: false })?.isFile()) {
-      problems.push(`${artifact}: build artifact is missing`);
+  for (const directory of ['dist', path.join('build-plugin', 'dist')]) {
+    for (const file of new Set([...PLUGIN_DIST_FILES, ...REQUIRED_SERVER_FILES])) {
+      const artifact = path.join(directory, file);
+      if (!fs.statSync(path.join(root, artifact), { throwIfNoEntry: false })?.isFile()) {
+        problems.push(`${artifact}: build artifact is missing`);
+      }
     }
   }
   if (problems.length) throw new Error(problems.join('\n'));

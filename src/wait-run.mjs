@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import http from 'node:http';
 import { readHubAuth, resolveDataDir } from './config.mjs';
+import { connectCore } from './ipc.mjs';
 
 const TERMINAL_STATES = new Set(['succeeded', 'failed', 'timeout', 'cancelled']);
 
@@ -93,8 +94,8 @@ async function main() {
   const dataDir = resolveDataDir();
   const auth = readHubAuth(dataDir);
   const explicitToken = args.token || process.env.AI_HUB_TOKEN;
-  if (!explicitToken && !auth) throw new Error('找不到会话令牌，请启动 AI Hub 或设置 AI_HUB_TOKEN');
-  const port = args.port || auth?.port || Number(process.env.AI_HUB_HTTP_PORT) || 19889;
+  const port = [args.port, auth?.port, Number(process.env.AI_HUB_HTTP_PORT)]
+    .find((value) => Number.isInteger(value) && value >= 1024 && value <= 65535);
   const authorization = () => `Bearer ${explicitToken || readHubAuth(dataDir)?.token || auth.token}`;
 
   const finished = new Map();
@@ -102,20 +103,21 @@ async function main() {
   let reconnectTimer = null;
   let fallbackTimer = null;
   let deadlineTimer = null;
+  let ipcClient;
+  let ipcAttempt;
   let closed = false;
+
+  const stopHttp = () => {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    if (fallbackTimer) clearInterval(fallbackTimer);
+    sseReq?.destroy();
+  };
 
   const cleanup = () => {
     closed = true;
-    if (reconnectTimer) clearTimeout(reconnectTimer);
-    if (fallbackTimer) clearInterval(fallbackTimer);
-    if (deadlineTimer) clearTimeout(deadlineTimer);
-    if (sseReq) {
-      try {
-        sseReq.destroy();
-      } catch {
-        // ignore
-      }
-    }
+    stopHttp();
+    clearTimeout(deadlineTimer);
+    ipcClient?.close();
   };
 
   const finishAndExit = () => {
@@ -136,8 +138,35 @@ async function main() {
     process.stdout.write(`${blocks.join('\n\n' + '='.repeat(60) + '\n\n')}\n`);
   };
 
+  const waitViaIpc = async () => {
+    const client = await connectCore({ dataDir });
+    if (closed) {
+      client.close();
+      return;
+    }
+    ipcClient = client;
+    stopHttp();
+    await Promise.all(runIds.filter((id) => !finished.has(id)).map(async (id) => {
+      const run = await client.request('core.waitRun', { run_id: id });
+      if (run && TERMINAL_STATES.has(run.status)) finished.set(id, run);
+    }));
+    if (!closed && finished.size === runIds.length) finishAndExit();
+  };
+
+  const tryIpc = () => {
+    if (closed || ipcAttempt) return;
+    ipcAttempt = waitViaIpc().catch((err) => {
+      if (closed) return;
+      if (ipcClient) {
+        cleanup();
+        console.error(`[ai-hub wait-run] Error: ${err.message}`);
+        process.exitCode = 1;
+      }
+    }).finally(() => { ipcAttempt = undefined; });
+  };
+
   const checkPending = async () => {
-    if (closed) return;
+    if (closed || ipcClient) return;
     for (const id of runIds) {
       if (finished.has(id)) continue;
       try {
@@ -155,7 +184,7 @@ async function main() {
   };
 
   const connectSse = () => {
-    if (closed) return;
+    if (closed || ipcClient) return;
     sseReq = http.get(
       {
         host: '127.0.0.1',
@@ -164,6 +193,10 @@ async function main() {
         headers: { Accept: 'text/event-stream', Authorization: authorization() },
       },
       (res) => {
+        if (res.statusCode >= 400) {
+          res.resume();
+          tryIpc();
+        }
         res.setEncoding('utf8');
         let buf = '';
         let eventName = '';
@@ -202,7 +235,7 @@ async function main() {
 
         res.on('error', () => {});
         res.on('close', () => {
-          if (!closed) {
+          if (!closed && !ipcClient) {
             reconnectTimer = setTimeout(connectSse, 1500);
           }
         });
@@ -210,7 +243,8 @@ async function main() {
     );
 
     sseReq.on('error', () => {
-      if (!closed) {
+      if (!closed && !ipcClient) {
+        tryIpc();
         reconnectTimer = setTimeout(connectSse, 2000);
       }
     });
@@ -222,6 +256,18 @@ async function main() {
     console.error(`[ai-hub wait-run] 等待超时 (${timeoutSec}s)，仍在运行中的任务: ${pendingIds.join(', ')}`);
     process.exit(124);
   }, timeoutSec * 1000);
+
+  if (!port || (!explicitToken && !auth)) {
+    try {
+      await waitViaIpc();
+    } catch (err) {
+      if (!closed) {
+        cleanup();
+        throw err;
+      }
+    }
+    return;
+  }
 
   await checkPending();
   if (closed) return;

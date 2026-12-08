@@ -3,17 +3,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { getAdapterDescriptors, PERSONA_PRESETS } from './adapters.mjs';
-import { ConfigError, loadConfig, probeAllClis, readHubAuth, resolveDataDir, saveConfig } from './config.mjs';
-import { ConflictError, CONTRACT_KINDS, ContractInputError, HubDatabase, USAGE_WINDOWS } from './db.mjs';
-import { createDispatcher, DISPATCH_KINDS, DispatchError } from './dispatch.mjs';
-import { killRun } from './runners.mjs';
-import { startHttpServer } from './http-server.mjs';
+import { PERSONA_PRESETS } from './adapters.mjs';
+import { resolveDataDir } from './config.mjs';
+import { getDashboardHtmlPath, startCore } from './core-daemon.mjs';
+import { CONTRACT_KINDS, ContractInputError, USAGE_WINDOWS } from './db.mjs';
+import { DISPATCH_KINDS } from './dispatch.mjs';
+import { ensureCoreConnected } from './ipc.mjs';
 import { APP_VERSION } from './version.mjs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_URI = 'ui://ai-hub/dashboard.html';
 const PROTOCOL_VERSIONS = ['2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25'];
 const QUICK_TITLES = {
@@ -22,64 +20,38 @@ const QUICK_TITLES = {
   codex_exec: '面板快捷执行',
   codex_review: '面板 L2 红线终审',
 };
-const DATA_DIR = resolveDataDir(process.argv);
-let currentConfig = loadConfig(DATA_DIR);
-const db = new HubDatabase(DATA_DIR, { persona: currentConfig.persona });
-process.once('SIGINT', () => process.exit(130));
-process.once('SIGTERM', () => process.exit(143));
-db.syncModelLabels(currentConfig);
-if (db.isPrimaryOwner) {
-  setImmediate(() => {
-    try {
-      db.backfillHistoricalUsage();
-    } catch (err) {
-      process.stderr.write(`[ai-hub] Usage backfill failed: ${err.message}\n`);
-    }
+const DATA_DIR = resolveDataDir();
+const toolErrors = new Set(['DispatchError', 'ConfigError', 'ConflictError', 'ContractInputError']);
+let connection;
+let closed = false;
+
+function getCore() {
+  if (closed) throw new Error('MCP input is closed');
+  connection ??= ensureCoreConnected({ dataDir: DATA_DIR }).catch(async (err) => {
+    if (process.env.AI_HUB_INPROCESS_CORE !== '1' || !['EPERM', 'EACCES'].includes(err.code)) throw err;
+    const local = await startCore({ dataDir: DATA_DIR, useSocket: false });
+    if (!local) throw new Error('AI Hub data directory already has an execution owner');
+    return local;
+  }).then((client) => {
+    client.once?.('disconnect', () => { connection = undefined; });
+    if (closed) void client.close();
+    return client;
+  }).catch((err) => {
+    connection = undefined;
+    throw err;
   });
+  return connection;
 }
 
-function getDashboardHtmlPath() {
-  if (process.env.AI_HUB_APP_HTML && fs.existsSync(process.env.AI_HUB_APP_HTML)) {
-    return process.env.AI_HUB_APP_HTML;
-  }
-  const sibling = path.join(__dirname, 'dashboard.html');
-  if (fs.existsSync(sibling)) return sibling;
-  const distPath = path.join(__dirname, '..', 'dist', 'dashboard.html');
-  if (fs.existsSync(distPath)) return distPath;
-  return null;
+async function callCore(method, params) {
+  return (await getCore()).request(`core.${method}`, params);
 }
 
-const dispatch = createDispatcher({ db, getConfig: () => currentConfig });
-const activeHttpPort = currentConfig.enableHttpServer && db.isPrimaryOwner
-  ? (await startHttpServer({
-    db,
-    dataDir: DATA_DIR,
-    getConfig: () => currentConfig,
-    setConfig: (cfg) => {
-      currentConfig = cfg;
-    },
-    getDashboardHtmlPath,
-    dispatch,
-  })).port
-  : null;
-
-function httpPort() {
-  if (activeHttpPort) return activeHttpPort;
-  const primaryAuth = db.isPrimaryOwner ? null : readHubAuth(DATA_DIR);
-  return primaryAuth?.port ?? currentConfig.httpPort;
-}
-
-function buildFullSnapshot() {
-  const clis = probeAllClis(currentConfig);
-  return {
-    ...db.getDashboardState(),
-    config: currentConfig,
-    clis,
-    adapters: getAdapterDescriptors(currentConfig, clis),
-    personaPresets: PERSONA_PRESETS,
-    httpUrl: `http://127.0.0.1:${httpPort()}`,
-    dataDir: DATA_DIR,
-  };
+function dispatchArgs(args) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return args;
+  if (args.workdir === undefined) return { ...args, workdir: process.cwd() };
+  if (typeof args.workdir === 'string' && args.workdir) return { ...args, workdir: path.resolve(args.workdir) };
+  return args;
 }
 
 const TOOLS = [
@@ -375,23 +347,25 @@ const TOOLS = [
   },
 ];
 
-function buildWaitCommand(runId) {
+function buildWaitCommand(runId, httpPort) {
   const waitScript = path.join(__dirname, 'wait-run.mjs');
   const quote = (value) => `"${value.replace(/["\\$`]/g, '\\$&')}"`;
   const dataDirArg = DATA_DIR === resolveDataDir([]) ? '' : ` ${quote(`--data_dir=${path.resolve(DATA_DIR)}`)}`;
-  return `node ${quote(waitScript)} --port ${httpPort()} ${runId}${dataDirArg}`;
+  const portArg = httpPort ? ` --port ${httpPort}` : '';
+  return `node ${quote(waitScript)}${portArg} ${runId}${dataDirArg}`;
 }
 
 async function runWithSoftWait({ label, args, kind, allowEmptyPrompt, formatResult }) {
-  const { run: createdRun, promise: runPromise } = dispatch(kind, args, { allowEmptyPrompt });
-  runPromise.catch(() => {});
-
   const immediateAsync = Boolean(args.async) || args.soft_wait_sec === 0;
   const rawSoft = args.soft_wait_sec !== undefined ? Number(args.soft_wait_sec) : 25;
   const softWaitSec = immediateAsync ? 0 : Math.max(0, Math.min(120, Number.isFinite(rawSoft) ? rawSoft : 25));
+  const { run: createdRun, result, httpPort } = await callCore('dispatch', {
+    kind, args: dispatchArgs(args), allowEmptyPrompt, waitMs: softWaitSec * 1000,
+  });
+  if (result !== undefined) return formatResult(result);
 
   if (softWaitSec === 0 && createdRun) {
-    const waitCmd = buildWaitCommand(createdRun.id);
+    const waitCmd = buildWaitCommand(createdRun.id, httpPort);
     return {
       content: [
         {
@@ -413,26 +387,13 @@ async function runWithSoftWait({ label, args, kind, allowEmptyPrompt, formatResu
     };
   }
 
-  let timer = null;
-  const raced = await Promise.race([
-    runPromise.then((result) => ({ done: true, result })),
-    new Promise((resolve) => {
-      timer = setTimeout(() => resolve({ done: false }), softWaitSec * 1000);
-    }),
-  ]).finally(() => clearTimeout(timer));
-
-  if (raced.done) {
-    return formatResult(raced.result);
-  }
-
-  const runObj = createdRun || { id: '', title: label, status: 'running' };
-  const waitCmd = buildWaitCommand(runObj.id);
+  const waitCmd = buildWaitCommand(createdRun.id, httpPort);
   return {
     content: [
       {
         type: 'text',
         text: [
-          `[${label} 后台持续执行中] run_id=${runObj.id} | 标题=${runObj.title}`,
+          `[${label} 后台持续执行中] run_id=${createdRun.id} | 标题=${createdRun.title}`,
           `已运行超过 ${softWaitSec}s，为彻底避免 MCP 3 分钟硬超时已自动转后台继续执行。`,
           `请立即使用 run_command 执行以下零轮询等待命令（设 WaitMsBeforeAsync=500），然后结束本轮——任务完成那一刻系统会自动唤醒你并带回完整输出（支持一次拼接多个 run_id 并行等待）：`,
           waitCmd,
@@ -442,7 +403,7 @@ async function runWithSoftWait({ label, args, kind, allowEmptyPrompt, formatResu
     structuredContent: {
       async: true,
       status: 'running',
-      run: runObj,
+      run: createdRun,
       wait_cmd: waitCmd,
     },
     isError: false,
@@ -452,11 +413,11 @@ async function runWithSoftWait({ label, args, kind, allowEmptyPrompt, formatResu
 async function handleToolCall(name, args = {}) {
   switch (name) {
     case 'open_ai_hub': {
-      const snapshot = buildFullSnapshot();
+      const snapshot = await callCore('getSnapshot');
       const clis = snapshot.clis;
       const summary = [
         `AI 中台已就绪（本地实时数据服务: ${snapshot.httpUrl}）。`,
-        `CLI 状态: Antigravity=就绪, Codex=${clis.codex.found ? '就绪' : '未配置路径'}, DSH=${clis.dsh.found ? '就绪' : '未配置路径'}${currentConfig.demoMode ? '（演示模式开启）' : ''}。`,
+        `CLI 状态: Antigravity=就绪, Codex=${clis.codex.found ? '就绪' : '未配置路径'}, DSH=${clis.dsh.found ? '就绪' : '未配置路径'}${snapshot.config.demoMode ? '（演示模式开启）' : ''}。`,
         `累计任务: ${snapshot.metrics.totalRuns}（成功 ${snapshot.metrics.succeeded} / 失败 ${snapshot.metrics.failed} / 运行中 ${snapshot.metrics.running}）。`,
       ].join('\n');
       return {
@@ -466,20 +427,7 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'hub_sync_agent_status': {
-      for (const [field, value] of Object.entries({ tokens_in: args.tokens_in, tokens_out: args.tokens_out })) {
-        if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
-          throw new DispatchError(`${field} must be a non-negative integer`);
-        }
-      }
-      const synced = db.syncOrchestratorStatus({
-        status: args.status,
-        currentTask: args.current_task,
-        modelLabel: args.model_label,
-        notes: args.notes,
-        workdir: args.workdir,
-        tokensIn: args.tokens_in,
-        tokensOut: args.tokens_out,
-      });
+      const synced = await callCore('syncAgentStatus', { ...args });
       const runTag = synced.run ? ` | run_id=${synced.run.id} (${synced.runAction})` : '';
       return {
         content: [
@@ -493,7 +441,8 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'hub_create_contract': {
-      const contract = db.upsertContract(args);
+      if (typeof args !== 'object' || Array.isArray(args)) throw new ContractInputError('Contract input must be an object');
+      const contract = await callCore('upsertContract', args);
       return {
         content: [{ type: 'text', text: `已保存接口契约 [${contract.id}] ${contract.title} (状态: ${contract.status})` }],
         structuredContent: { contract },
@@ -501,7 +450,7 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'hub_list_contracts': {
-      const contracts = db.listContracts({
+      const contracts = await callCore('listContracts', {
         workspace_id: args.workspace_id,
         kind: args.kind,
         status: args.status,
@@ -580,7 +529,7 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'hub_get_summary': {
-      const snap = buildFullSnapshot();
+      const snap = await callCore('getSummary');
       const pa = snap.metrics.perAgent || {};
       const lines = [
         '### AI 中台状态摘要',
@@ -588,7 +537,7 @@ async function handleToolCall(name, args = {}) {
           const cnt = pa[a.id]?.totalRuns || 0;
           return `- **${a.name}** (${a.model_label}): ${a.status} · 累计 ${cnt} 次${a.current_task ? ` — ${a.current_task}` : ''}`;
         }),
-        `- CLI 健康检查: Codex=${snap.clis.codex.found ? snap.clis.codex.resolvedPath : '未找到'} | DSH=${snap.clis.dsh.found ? snap.clis.dsh.resolvedPath : '未找到'} | 演示模式=${currentConfig.demoMode}`,
+        `- CLI 健康检查: Codex=${snap.clis.codex.found ? snap.clis.codex.resolvedPath : '未找到'} | DSH=${snap.clis.dsh.found ? snap.clis.dsh.resolvedPath : '未找到'} | 演示模式=${snap.config.demoMode}`,
         `- 累计执行: ${snap.metrics.totalRuns} 次（成功 ${snap.metrics.succeeded}, 失败 ${snap.metrics.failed}, 运行中 ${snap.metrics.running}, DSH 累计发现 ${snap.metrics.totalFindings} 条问题）`,
       ];
       return {
@@ -598,10 +547,7 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'hub_get_usage': {
-      if (args.window !== undefined && !USAGE_WINDOWS.includes(args.window)) {
-        throw new DispatchError('Invalid usage window');
-      }
-      const report = db.getUsageReport({ window: args.window });
+      const report = await callCore('getUsage', { window: args.window });
       return {
         content: [{ type: 'text', text: JSON.stringify(report) }],
         structuredContent: report,
@@ -609,7 +555,7 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'app_get_dashboard_state': {
-      const snap = buildFullSnapshot();
+      const snap = await callCore('getSnapshot');
       return {
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: snap,
@@ -617,7 +563,7 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'app_get_run_logs': {
-      const detail = db.getRunDetail(args.run_id);
+      const detail = await callCore('getRunDetail', { run_id: args.run_id });
       if (!detail) {
         return {
           content: [{ type: 'text', text: 'Run not found' }],
@@ -632,7 +578,7 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'app_get_contract': {
-      const contract = db.getContract(args.id);
+      const contract = await callCore('getContract', { id: args.id });
       if (!contract) {
         return {
           content: [{ type: 'text', text: `Contract not found: ${args.id}` }],
@@ -647,11 +593,7 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'app_update_config': {
-      currentConfig = saveConfig(DATA_DIR, args);
-      if (args.persona !== undefined) db.syncPersona(currentConfig.persona, { force: true });
-      db.syncModelLabels(currentConfig);
-      db.emit('state_changed', { reason: 'config_updated' });
-      const snap = buildFullSnapshot();
+      const snap = await callCore('updateConfig', { ...args });
       return {
         content: [{ type: 'text', text: 'Configuration updated' }],
         structuredContent: snap,
@@ -659,35 +601,38 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'app_quick_dispatch': {
-      dispatch(args.kind, { ...args, title: args.title || QUICK_TITLES[args.kind] }, { source: 'app' }).promise.catch(() => {});
+      const { snapshot } = await callCore('dispatch', {
+        kind: args.kind,
+        args: dispatchArgs({ ...args, title: args.title || QUICK_TITLES[args.kind] }),
+        source: 'app',
+      });
       return {
         content: [{ type: 'text', text: 'dispatched' }],
-        structuredContent: { accepted: true, ...buildFullSnapshot() },
+        structuredContent: { accepted: true, ...snapshot },
       };
     }
 
     case 'app_kill_run': {
-      const resKill = killRun(db, args.run_id);
+      const resKill = await callCore('killRun', { run_id: args.run_id });
       return {
         content: [{ type: 'text', text: resKill.killed ? 'killed' : 'not running' }],
-        structuredContent: { ...resKill, ...buildFullSnapshot() },
+        structuredContent: resKill,
       };
     }
 
     case 'app_clear_history': {
-      db.clearHistory();
+      const snapshot = await callCore('clearHistory');
       return {
         content: [{ type: 'text', text: 'cleared' }],
-        structuredContent: buildFullSnapshot(),
+        structuredContent: snapshot,
       };
     }
 
     case 'app_backfill_usage': {
-      const result = db.backfillHistoricalUsage();
-      const snap = buildFullSnapshot();
+      const { snapshot, ...result } = await callCore('backfillUsage');
       return {
         content: [{ type: 'text', text: `backfilled ${result.updated}` }],
-        structuredContent: { ...result, snapshot: snap, usage7d: snap.usage7d },
+        structuredContent: { ...result, snapshot, usage7d: snapshot.usage7d },
       };
     }
 
@@ -697,6 +642,7 @@ async function handleToolCall(name, args = {}) {
 }
 
 function writeMessage(msg) {
+  if (closed) return;
   process.stdout.write(`${JSON.stringify(msg)}\n`);
 }
 
@@ -704,6 +650,7 @@ async function handleRequest(req) {
   const { id, method, params } = req;
   try {
     if (method === 'initialize') {
+      await getCore();
       const clientVersion = params?.protocolVersion;
       return writeMessage({
         jsonrpc: '2.0',
@@ -736,10 +683,9 @@ async function handleRequest(req) {
         const result = await handleToolCall(params?.name, params?.arguments || {});
         return writeMessage({ jsonrpc: '2.0', id, result });
       } catch (err) {
-        if (!(err instanceof DispatchError || err instanceof ConfigError
-          || err instanceof ConflictError || err instanceof ContractInputError)) throw err;
+        if (!toolErrors.has(err.name) && !toolErrors.has(err.constructor.name)) throw err;
         const structuredContent = { error: err.message };
-        if (err instanceof ConflictError) structuredContent.code = err.code;
+        if (err.code === 'CONFLICT') structuredContent.code = err.code;
         return writeMessage({
           jsonrpc: '2.0', id,
           result: { content: [{ type: 'text', text: err.message }], structuredContent, isError: true },
@@ -811,7 +757,7 @@ async function handleRequest(req) {
       writeMessage({
         jsonrpc: '2.0',
         id,
-        error: { code: err.code || -32603, message: err.message || String(err) },
+        error: { code: err.rpcCode ?? (typeof err.code === 'number' ? err.code : -32603), message: err.message || String(err) },
       });
     }
   }
@@ -832,3 +778,19 @@ rl.on('line', (line) => {
     });
   }
 });
+
+function closeClient() {
+  closed = true;
+  process.stdin.pause();
+  process.off('SIGINT', onSignal);
+  process.off('SIGTERM', onSignal);
+  void connection?.then((client) => client.close()).catch(() => {});
+}
+
+function onSignal() {
+  rl.close();
+}
+
+rl.once('close', closeClient);
+process.once('SIGINT', onSignal);
+process.once('SIGTERM', onSignal);

@@ -100,11 +100,45 @@ export class ContractInputError extends Error {
   status = 400;
 }
 
+export class SessionInputError extends Error {
+  constructor(message, status = 400) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function sessionInput(input, required, optional = []) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new SessionInputError('Input must be an object');
+  }
+  for (const field of required) {
+    if (typeof input[field] !== 'string' || !input[field].trim()) {
+      throw new SessionInputError(`${field} must be a non-empty string`);
+    }
+  }
+  for (const field of optional) {
+    if (input[field] !== undefined && typeof input[field] !== 'string') {
+      throw new SessionInputError(`${field} must be a string`);
+    }
+  }
+  return input;
+}
+
+function safeJson(value) {
+  return JSON.stringify(value, (_key, item) => {
+    if (typeof item === 'string') return redactSecrets(item);
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      return Object.fromEntries(Object.entries(item).map(([key, entry]) => [redactSecrets(key), entry]));
+    }
+    return item;
+  });
+}
+
 export class HubDatabase extends EventEmitter {
   #releaseLock;
   #openLogPems = new Map();
 
-  constructor(dataDir, { persona = 'default' } = {}) {
+  constructor(dataDir, { persona = 'default', primaryOnly = false } = {}) {
     super();
     this.dataDir = dataDir;
     fs.mkdirSync(dataDir, { recursive: true });
@@ -113,17 +147,28 @@ export class HubDatabase extends EventEmitter {
     try {
       this.db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
       enableWal(this.db);
-      this.initSchema(persona);
+      this.initSchema(persona, primaryOnly);
     } catch (err) {
       this.close();
       throw err;
     }
   }
 
-  initSchema(persona) {
-    // Serialize lock takeover and recovery across all connections to this database.
-    this.db.exec('BEGIN IMMEDIATE');
+  #transaction(operation, { readOnly = false } = {}) {
+    this.db.exec(readOnly ? 'BEGIN' : 'BEGIN IMMEDIATE');
     try {
+      const result = operation();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  initSchema(persona, primaryOnly) {
+    // Serialize lock takeover and recovery across all connections to this database.
+    this.#transaction(() => {
       const lockPath = path.join(this.dataDir, 'hub.lock');
       this.isPrimaryOwner = claimDataLock(lockPath);
       if (this.isPrimaryOwner) {
@@ -136,12 +181,8 @@ export class HubDatabase extends EventEmitter {
         };
         process.once('exit', this.#releaseLock);
       }
-      this.#initSchema(persona);
-      this.db.exec('COMMIT');
-    } catch (err) {
-      this.db.exec('ROLLBACK');
-      throw err;
-    }
+      if (this.isPrimaryOwner || !primaryOnly) this.#initSchema(persona);
+    });
   }
 
   close() {
@@ -236,6 +277,7 @@ export class HubDatabase extends EventEmitter {
     }
 
     if (version < 2) this.#migrateContractRevisions();
+    if (version < 3) this.#migrateConversations();
 
     if (!this.isPrimaryOwner) return;
     // Recover any stale running tasks from a previous crash
@@ -284,6 +326,54 @@ export class HubDatabase extends EventEmitter {
       FROM contracts
       WHERE NOT EXISTS (SELECT 1 FROM contract_revisions WHERE contract_id = contracts.id);
       PRAGMA user_version = 2;
+    `);
+  }
+
+  #migrateConversations() {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS workspaces (
+        id TEXT PRIMARY KEY, root_path TEXT UNIQUE NOT NULL, name TEXT NOT NULL,
+        default_branch TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS conversations (
+        id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, title TEXT NOT NULL,
+        mode TEXT NOT NULL DEFAULT 'war_room', lead_adapter_id TEXT NOT NULL DEFAULT 'antigravity',
+        lead_config_json TEXT NOT NULL DEFAULT '{}', source TEXT NOT NULL DEFAULT 'web',
+        archived INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS turns (
+        id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, seq INTEGER NOT NULL,
+        idempotency_key TEXT NOT NULL DEFAULT '', payload_hash TEXT NOT NULL DEFAULT '',
+        user_prompt TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'running',
+        created_at INTEGER NOT NULL, finished_at INTEGER, UNIQUE(conversation_id, seq)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_turns_idempotency
+        ON turns(conversation_id, idempotency_key) WHERE idempotency_key != '';
+      CREATE TABLE IF NOT EXISTS messages (
+        id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, turn_id TEXT NOT NULL, role TEXT NOT NULL,
+        agent_id TEXT NOT NULL DEFAULT '', job_id TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '',
+        content TEXT NOT NULL, metadata_json TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'final',
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS agent_jobs (
+        id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, turn_id TEXT NOT NULL, parent_job_id TEXT,
+        agent_id TEXT NOT NULL, adapter_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'worker',
+        action TEXT NOT NULL, run_id TEXT, status TEXT NOT NULL DEFAULT 'queued', summary TEXT NOT NULL DEFAULT '',
+        process_cleared INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, started_at INTEGER, finished_at INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS adapter_sessions (
+        id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, workspace_id TEXT NOT NULL, agent_slot TEXT NOT NULL,
+        adapter_id TEXT NOT NULL, profile_key TEXT NOT NULL DEFAULT '', permission_level TEXT NOT NULL DEFAULT 'read-only',
+        native_session_id TEXT NOT NULL, last_run_id TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'active',
+        updated_at INTEGER NOT NULL, UNIQUE(conversation_id, workspace_id, agent_slot, adapter_id, profile_key, permission_level)
+      );
+      CREATE TABLE IF NOT EXISTS conversation_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL, turn_id TEXT NOT NULL DEFAULT '',
+        job_id TEXT NOT NULL DEFAULT '', run_id TEXT NOT NULL DEFAULT '', type TEXT NOT NULL,
+        log_id INTEGER, payload_json TEXT NOT NULL DEFAULT '{}', ts INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_conv_events_cid_seq ON conversation_events(conversation_id, seq);
+      PRAGMA user_version = 3;
     `);
   }
 
@@ -336,7 +426,7 @@ export class HubDatabase extends EventEmitter {
     this.db.prepare(`
       INSERT INTO runs (id, agent_id, action, title, prompt, workdir, status, started_at, execution_kind, source)
       VALUES (?, ?, ?, ?, ?, ?, 'running', ?, ?, ?)
-    `).run(id, agentId, action, title, prompt, workdir, now, executionKind, source);
+    `).run(id, agentId, action, title, redactSecrets(prompt), workdir, now, executionKind, source);
 
     this.updateAgentStatus(agentId, {
       status: agentStatusForAction(action),
@@ -675,8 +765,12 @@ export class HubDatabase extends EventEmitter {
     `).all(...params, limit);
   }
 
+  getRun(runId) {
+    return this.db.prepare('SELECT * FROM runs WHERE id = ?').get(runId) ?? null;
+  }
+
   getRunDetail(runId) {
-    const run = this.db.prepare('SELECT * FROM runs WHERE id = ?').get(runId);
+    const run = this.getRun(runId);
     if (!run) return null;
     const logs = this.db
       .prepare('SELECT id, ts, stream, line FROM run_logs WHERE run_id = ? ORDER BY id ASC LIMIT 500')
@@ -823,11 +917,226 @@ export class HubDatabase extends EventEmitter {
     };
   }
 
-  clearHistory() {
-    this.db.exec("DELETE FROM run_logs WHERE run_id IN (SELECT id FROM runs WHERE status != 'running');");
-    this.db.exec("DELETE FROM runs WHERE status != 'running';");
+  upsertWorkspace(input) {
+    const { root_path, name, default_branch } = sessionInput(input, ['root_path', 'name'], ['default_branch']);
+    if (!path.isAbsolute(root_path) || /[\x00-\x1f\x7f]/.test(root_path)) {
+      throw new SessionInputError('root_path must be an absolute path');
+    }
+    const root = path.resolve(root_path);
     const now = Date.now();
-    this.db.prepare("UPDATE agents SET status = 'idle', current_task = '', notes = '', updated_at = ? WHERE status != 'running' AND status != 'planning' AND status != 'reviewing'").run(now);
+    return this.db.prepare(`
+      INSERT INTO workspaces (id, root_path, name, default_branch, created_at, updated_at)
+      VALUES (?, ?, ?, coalesce(?, ''), ?, ?)
+      ON CONFLICT(root_path) DO UPDATE SET name = excluded.name,
+        default_branch = coalesce(?, workspaces.default_branch), updated_at = excluded.updated_at
+      RETURNING *
+    `).get(`ws_${crypto.randomUUID()}`, root, name, default_branch ?? null, now, now, default_branch ?? null);
+  }
+
+  listWorkspaces() {
+    return this.db.prepare('SELECT * FROM workspaces ORDER BY updated_at DESC, rowid DESC').all();
+  }
+
+  getWorkspace(id) {
+    return this.db.prepare('SELECT * FROM workspaces WHERE id = ?').get(id) ?? null;
+  }
+
+  createConversation(input) {
+    const {
+      workspace_id, title, mode = 'war_room', lead_adapter_id = 'antigravity', lead_config = {}, source = 'web',
+    } = sessionInput(input, ['workspace_id', 'title'], ['mode', 'lead_adapter_id', 'source']);
+    if (!lead_config || typeof lead_config !== 'object' || Array.isArray(lead_config)) {
+      throw new SessionInputError('lead_config must be an object');
+    }
+    if (!this.getWorkspace(workspace_id)) throw new SessionInputError('Workspace not found', 404);
+    const now = Date.now();
+    return this.db.prepare(`
+      INSERT INTO conversations (id, workspace_id, title, mode, lead_adapter_id, lead_config_json, source,
+        created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
+    `).get(`conv_${crypto.randomUUID()}`, workspace_id, title, mode, lead_adapter_id, safeJson(lead_config), source, now, now);
+  }
+
+  listConversations(input = {}) {
+    const { workspace_id, include_archived = false } = sessionInput(input, [], ['workspace_id']);
+    if (typeof include_archived !== 'boolean') throw new SessionInputError('include_archived must be a boolean');
+    return this.db.prepare(`
+      SELECT * FROM conversations WHERE (? IS NULL OR workspace_id = ?) AND (? OR archived = 0)
+      ORDER BY updated_at DESC, rowid DESC
+    `).all(workspace_id ?? null, workspace_id ?? null, Number(include_archived));
+  }
+
+  getConversation(id) {
+    return this.#transaction(() => {
+      const conversation = this.db.prepare('SELECT * FROM conversations WHERE id = ?').get(id);
+      if (!conversation) return null;
+      const turns = this.db.prepare('SELECT * FROM turns WHERE conversation_id = ? ORDER BY seq').all(id);
+      const messages = this.db.prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY rowid').all(id);
+      const jobs = this.db.prepare('SELECT * FROM agent_jobs WHERE conversation_id = ? ORDER BY rowid').all(id);
+      const sessions = this.db.prepare('SELECT * FROM adapter_sessions WHERE conversation_id = ? ORDER BY rowid').all(id);
+      const { lastSeq } = this.db.prepare(
+        'SELECT coalesce(max(seq), 0) AS lastSeq FROM conversation_events WHERE conversation_id = ?',
+      ).get(id);
+      return { conversation, turns, messages, jobs, sessions, lastSeq };
+    }, { readOnly: true });
+  }
+
+  submitTurn(input) {
+    const { conversation_id, prompt, idempotency_key = '', agent_id = '' } =
+      sessionInput(input, ['conversation_id', 'prompt'], ['idempotency_key', 'agent_id']);
+    const safePrompt = redactSecrets(prompt);
+    const payloadHash = crypto.createHash('sha256').update(JSON.stringify({ prompt: safePrompt, agent_id })).digest('hex');
+    const result = this.#transaction(() => {
+      if (idempotency_key) {
+        const turn = this.db.prepare('SELECT * FROM turns WHERE conversation_id = ? AND idempotency_key = ?')
+          .get(conversation_id, idempotency_key);
+        if (turn) {
+          if (turn.payload_hash !== payloadHash) {
+            throw new ConflictError('Idempotency key already used with a different payload');
+          }
+          const message = this.db.prepare("SELECT * FROM messages WHERE turn_id = ? AND role = 'user' ORDER BY rowid LIMIT 1")
+            .get(turn.id);
+          return { turn, message, duplicate: true };
+        }
+      }
+      if (!this.db.prepare('SELECT 1 FROM conversations WHERE id = ?').get(conversation_id)) {
+        throw new SessionInputError('Conversation not found', 404);
+      }
+      const now = Date.now();
+      const turn = this.db.prepare(`
+        INSERT INTO turns (id, conversation_id, seq, idempotency_key, payload_hash, user_prompt, created_at)
+        VALUES (?, ?, (SELECT coalesce(max(seq), 0) + 1 FROM turns WHERE conversation_id = ?), ?, ?, ?, ?)
+        RETURNING *
+      `).get(`turn_${crypto.randomUUID()}`, conversation_id, conversation_id, idempotency_key, payloadHash, safePrompt, now);
+      const message = this.db.prepare(`
+        INSERT INTO messages (id, conversation_id, turn_id, role, agent_id, content, created_at, updated_at)
+        VALUES (?, ?, ?, 'user', ?, ?, ?, ?) RETURNING *
+      `).get(`msg_${crypto.randomUUID()}`, conversation_id, turn.id, agent_id, safePrompt, now, now);
+      this.db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(now, conversation_id);
+      const event = this.#insertConversationEvent({ conversation_id, turn_id: turn.id, type: 'message.final', payload: message, ts: now });
+      return { turn, message, event, duplicate: false };
+    });
+    if (!result.duplicate) this.emit('conversation_event', result.event);
+    return result;
+  }
+
+  createAgentJob(input) {
+    const {
+      conversation_id, turn_id, parent_job_id = null, agent_id, adapter_id, role = 'worker', action,
+      run_id = null, status = 'queued', summary = '', started_at = null, finished_at = null,
+    } = sessionInput(input, ['conversation_id', 'turn_id', 'agent_id', 'adapter_id', 'action'], ['role', 'status', 'summary']);
+    if (!this.db.prepare('SELECT 1 FROM turns WHERE id = ? AND conversation_id = ?').get(turn_id, conversation_id)) {
+      throw new SessionInputError('Turn not found in conversation', 404);
+    }
+    if (parent_job_id !== null && !this.db.prepare(
+      'SELECT 1 FROM agent_jobs WHERE id = ? AND conversation_id = ? AND turn_id = ?',
+    ).get(parent_job_id, conversation_id, turn_id)) {
+      throw new SessionInputError('Parent job not found in turn', 404);
+    }
+    return this.db.prepare(`
+      INSERT INTO agent_jobs (id, conversation_id, turn_id, parent_job_id, agent_id, adapter_id, role,
+        action, run_id, status, summary, created_at, started_at, finished_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
+    `).get(`job_${crypto.randomUUID()}`, conversation_id, turn_id, parent_job_id, agent_id, adapter_id, role,
+      action, run_id, status, redactSecrets(summary), Date.now(), started_at, finished_at);
+  }
+
+  updateAgentJob(id, input) {
+    sessionInput(input, [], ['status', 'summary']);
+    const entries = Object.entries(input).filter(([field]) =>
+      ['run_id', 'status', 'summary', 'process_cleared', 'started_at', 'finished_at'].includes(field));
+    if (!entries.length) return this.getAgentJob(id);
+    const values = entries.map(([field, value]) => {
+      if (field === 'summary') return redactSecrets(value);
+      if (field === 'process_cleared' && typeof value === 'boolean') return Number(value);
+      return value;
+    });
+    return this.db.prepare(`UPDATE agent_jobs SET ${entries.map(([field]) => `${field} = ?`).join(', ')}
+      WHERE id = ? RETURNING *`).get(...values, id) ?? null;
+  }
+
+  getAgentJob(id) {
+    return this.db.prepare('SELECT * FROM agent_jobs WHERE id = ?').get(id) ?? null;
+  }
+
+  cancelAgentJob(id) {
+    const { job, event } = this.#transaction(() => {
+      const current = this.getAgentJob(id);
+      if (!current) throw new SessionInputError('Job not found', 404);
+      if (['succeeded', 'failed', 'timeout', 'cancelled'].includes(current.status)) return { job: current };
+      const job = this.updateAgentJob(id, { status: 'cancelled', finished_at: Date.now() });
+      const event = this.#insertConversationEvent({
+        conversation_id: job.conversation_id, turn_id: job.turn_id, job_id: id,
+        run_id: job.run_id ?? '', type: 'job.cancelled', payload: job,
+      });
+      return { job, event };
+    });
+    if (event) this.emit('conversation_event', event);
+    return job;
+  }
+
+  #insertConversationEvent({
+    conversation_id, turn_id = '', job_id = '', run_id = '', type, log_id = null, payload = {}, ts = Date.now(),
+  }) {
+    return this.db.prepare(`
+      INSERT INTO conversation_events (conversation_id, turn_id, job_id, run_id, type, log_id, payload_json, ts)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
+    `).get(conversation_id, turn_id, job_id, run_id, type, log_id, safeJson(payload), ts);
+  }
+
+  appendConversationEvent(input) {
+    const event = this.#insertConversationEvent(sessionInput(input, ['conversation_id', 'type'], ['turn_id', 'job_id', 'run_id']));
+    this.emit('conversation_event', event);
+    return event;
+  }
+
+  listConversationEvents(conversationId, { afterSeq = 0, limit = 200 } = {}) {
+    if (!Number.isSafeInteger(afterSeq) || afterSeq < 0 || !Number.isSafeInteger(limit) || limit < 1) {
+      throw new SessionInputError('afterSeq must be a non-negative integer and limit must be a positive integer');
+    }
+    if (!this.db.prepare('SELECT 1 FROM conversations WHERE id = ?').get(conversationId)) {
+      throw new SessionInputError('Conversation not found', 404);
+    }
+    return this.db.prepare('SELECT * FROM conversation_events WHERE conversation_id = ? AND seq > ? ORDER BY seq LIMIT ?')
+      .all(conversationId, afterSeq, limit);
+  }
+
+  setAdapterSession(input) {
+    const {
+      conversation_id, workspace_id, agent_slot, adapter_id, profile_key = '', permission_level = 'read-only',
+      native_session_id, last_run_id = '', status = 'active',
+    } = sessionInput(input, ['conversation_id', 'workspace_id', 'agent_slot', 'adapter_id', 'native_session_id'],
+      ['profile_key', 'permission_level', 'last_run_id', 'status']);
+    return this.db.prepare(`
+      INSERT INTO adapter_sessions (id, conversation_id, workspace_id, agent_slot, adapter_id, profile_key, permission_level,
+        native_session_id, last_run_id, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(conversation_id, workspace_id, agent_slot, adapter_id, profile_key, permission_level) DO UPDATE SET
+        native_session_id = excluded.native_session_id, last_run_id = excluded.last_run_id,
+        status = excluded.status, updated_at = excluded.updated_at
+      RETURNING *
+    `).get(`session_${crypto.randomUUID()}`, conversation_id, workspace_id, agent_slot, adapter_id, profile_key,
+      permission_level, native_session_id, last_run_id, status, Date.now());
+  }
+
+  getAdapterSession(input) {
+    const { conversation_id, workspace_id, agent_slot, adapter_id, profile_key = '', permission_level = 'read-only' } =
+      sessionInput(input, ['conversation_id', 'workspace_id', 'agent_slot', 'adapter_id'], ['profile_key', 'permission_level']);
+    return this.db.prepare(`
+      SELECT * FROM adapter_sessions WHERE conversation_id = ? AND workspace_id = ? AND agent_slot = ?
+        AND adapter_id = ? AND profile_key = ? AND permission_level = ?
+    `).get(conversation_id, workspace_id, agent_slot, adapter_id, profile_key, permission_level) ?? null;
+  }
+
+  clearHistory() {
+    this.#transaction(() => {
+      const terminalRuns = "SELECT id FROM runs WHERE status IN ('succeeded', 'failed', 'timeout', 'cancelled')";
+      this.db.exec(`
+        UPDATE agent_jobs SET process_cleared = 1, run_id = NULL WHERE run_id IN (${terminalRuns});
+        DELETE FROM run_logs WHERE run_id IN (${terminalRuns});
+        DELETE FROM runs WHERE id IN (${terminalRuns});
+      `);
+      this.db.prepare("UPDATE agents SET status = 'idle', current_task = '', notes = '', updated_at = ? WHERE status != 'running' AND status != 'planning' AND status != 'reviewing'")
+        .run(Date.now());
+    });
     this.emit('state_changed', { reason: 'history_cleared' });
   }
 }

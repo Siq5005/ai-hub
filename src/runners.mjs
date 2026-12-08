@@ -236,6 +236,7 @@ export async function runDshInspect({
     let errPartial = '';
     let timedOut = false;
     let cancelled = false;
+    let spawnFailed = false;
 
     activeProcesses.set(run.id, {
       cancel: () => {
@@ -276,7 +277,8 @@ export async function runDshInspect({
       }
     });
 
-    child.on('error', (err) => {
+    child.once('error', (err) => {
+      spawnFailed = true;
       clearTimeout(timer);
       activeProcesses.delete(run.id);
       db.appendLog(run.id, 'system', `启动失败: ${err.message}`);
@@ -291,7 +293,8 @@ export async function runDshInspect({
       );
     });
 
-    child.on('close', (code) => {
+    child.once('close', (code) => {
+      if (spawnFailed) return;
       const finishedAt = Date.now();
       clearTimeout(timer);
       activeProcesses.delete(run.id);
@@ -479,6 +482,7 @@ export async function runCodex({
     let threadId = isResume ? String(resumeSessionId).trim() : '';
     let timedOut = false;
     let cancelled = false;
+    let spawnFailed = false;
 
     if (threadId) db.updateRunThreadId(run.id, threadId);
 
@@ -544,7 +548,8 @@ export async function runCodex({
       }
     });
 
-    child.on('error', (err) => {
+    child.once('error', (err) => {
+      spawnFailed = true;
       clearTimeout(timer);
       activeProcesses.delete(run.id);
       db.appendLog(run.id, 'system', `启动 Codex 失败: ${err.message}`);
@@ -558,7 +563,8 @@ export async function runCodex({
       );
     });
 
-    child.on('close', (code) => {
+    child.once('close', (code) => {
+      if (spawnFailed) return;
       clearTimeout(timer);
       activeProcesses.delete(run.id);
       if (outPartial.trim()) handleJsonlLine(outPartial);
@@ -751,6 +757,7 @@ export async function runCodexReview({
     let threadId = '';
     let timedOut = false;
     let cancelled = false;
+    let spawnFailed = false;
 
     activeProcesses.set(run.id, {
       cancel: () => {
@@ -814,7 +821,8 @@ export async function runCodexReview({
       }
     });
 
-    child.on('error', (err) => {
+    child.once('error', (err) => {
+      spawnFailed = true;
       clearTimeout(timer);
       activeProcesses.delete(run.id);
       db.appendLog(run.id, 'system', `启动 Codex Review 失败: ${err.message}`);
@@ -829,7 +837,8 @@ export async function runCodexReview({
       );
     });
 
-    child.on('close', (code) => {
+    child.once('close', (code) => {
+      if (spawnFailed) return;
       clearTimeout(timer);
       activeProcesses.delete(run.id);
       if (outPartial.trim()) handleJsonlLine(outPartial);
