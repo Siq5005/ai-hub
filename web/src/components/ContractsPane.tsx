@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { GitCompareArrows, Plus, X, ChevronDown, ChevronUp } from 'lucide-react';
+import { ChevronDown, ChevronUp, GitCompareArrows, Plus, X } from 'lucide-react';
 import { api, formatClock } from '../lib/api';
 import type { ContractDetail, ContractSummary } from '../lib/types';
 import { SafeMarkdown } from './SafeMarkdown';
@@ -11,11 +11,23 @@ interface ContractsPaneProps {
   onToast: (msg: string) => void;
 }
 
-const KIND_LABELS: Record<string, { label: string; tone: string }> = {
-  contract: { label: '接口契约', tone: 'text-[#F4B400] bg-[#F4B400]/10 border-[#F4B400]/30' },
-  decision: { label: '架构决策', tone: 'text-cyan-300 bg-cyan-500/10 border-cyan-400/30' },
-  pitfall: { label: '踩坑档案', tone: 'text-rose-300 bg-rose-500/10 border-rose-400/30' },
-  guardrail: { label: '机械守卫', tone: 'text-emerald-300 bg-emerald-500/10 border-emerald-400/30' },
+const KIND_LABELS: Record<string, { label: string; style: React.CSSProperties }> = {
+  contract: {
+    label: '接口契约',
+    style: { background: 'var(--accent-soft)', borderColor: 'var(--accent-border)', color: 'var(--accent-text)' },
+  },
+  decision: {
+    label: '架构决策',
+    style: { background: 'var(--badge-run-bg)', borderColor: 'var(--badge-run-border)', color: 'var(--badge-run-fg)' },
+  },
+  pitfall: {
+    label: '踩坑记录',
+    style: { background: 'var(--badge-err-bg)', borderColor: 'var(--badge-err-border)', color: 'var(--badge-err-fg)' },
+  },
+  guardrail: {
+    label: '机械守卫',
+    style: { background: 'var(--badge-ok-bg)', borderColor: 'var(--badge-ok-border)', color: 'var(--badge-ok-fg)' },
+  },
 };
 
 function computeSimpleLineDiff(prevText: string, nextText: string) {
@@ -85,7 +97,7 @@ export function ContractsPane({
       setDetails((prev) => ({ ...prev, [id]: full }));
       setSelectedRev((prev) => ({ ...prev, [id]: full.revision || 1 }));
     } catch (err) {
-      onToast(err instanceof Error ? err.message : '加载档案失败');
+      onToast(err instanceof Error ? err.message : '加载记录失败');
     }
   };
 
@@ -100,12 +112,12 @@ export function ContractsPane({
         status: 'aligned',
         workspace_id: activeWorkspacePath || '',
         content: content.trim(),
-        change_note: '从作战终端建档',
+        change_note: '从工作台新建',
       });
       setTitle('');
       setContent('');
       setShowCreate(false);
-      onToast('已写入版本化档案');
+      onToast('已保存版本化记录');
       onRefresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : '保存失败');
@@ -115,8 +127,8 @@ export function ContractsPane({
   };
 
   return (
-    <div className="flex h-full flex-col bg-[#0b0b0d]">
-      <div className="flex items-center justify-between gap-2 border-b border-white/[0.08] bg-[#0e0e10] px-3 py-2.5">
+    <div className="flex h-full flex-col">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-pane-header)] px-3 py-2.5">
         <div className="flex flex-wrap items-center gap-1">
           {[
             ['all', `全部 (${contracts.length})`],
@@ -129,10 +141,10 @@ export function ContractsPane({
               key={k}
               type="button"
               onClick={() => setKindFilter(k)}
-              className={`prts-btn rounded-[2px] border px-2 py-1 text-[11px] font-medium ${
+              className={`ui-btn rounded-lg border px-2 py-1 text-[11px] font-medium ${
                 kindFilter === k
-                  ? 'border-[#F4B400]/50 bg-[#F4B400]/15 text-[#F4B400]'
-                  : 'border-transparent text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-200'
+                  ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                  : 'border-transparent text-[var(--text-secondary)] hover:bg-[var(--bg-surface-2)]'
               }`}
             >
               {label}
@@ -142,47 +154,50 @@ export function ContractsPane({
         <button
           type="button"
           onClick={() => setShowCreate((s) => !s)}
-          className="prts-btn inline-flex shrink-0 items-center gap-1 rounded-[2px] border border-[#F4B400]/45 bg-[#F4B400]/15 px-2.5 py-1 text-xs font-medium text-[#F4B400] hover:bg-[#F4B400]/25"
+          className="ui-btn ui-btn-primary inline-flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-semibold"
         >
           {showCreate ? <X className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
-          {showCreate ? '取消' : '建档'}
+          {showCreate ? '取消' : '新建'}
         </button>
       </div>
 
       {showCreate && (
-        <form onSubmit={handleCreate} className="space-y-2.5 border-b border-white/[0.08] bg-[#101013] p-3">
+        <form
+          onSubmit={handleCreate}
+          className="space-y-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface-2)] p-3"
+        >
           <div className="flex gap-2">
             <select
               value={kind}
               onChange={(e) => setKind(e.target.value as 'contract' | 'decision' | 'pitfall' | 'guardrail')}
-              className="rounded-[2px] border border-white/[0.12] bg-[#080809] px-2 py-1.5 text-xs text-zinc-200 focus:outline-none"
+              className="rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2 py-1.5 text-xs text-[var(--text-primary)] focus:outline-none"
             >
               <option value="contract">接口契约</option>
               <option value="decision">架构决策</option>
-              <option value="pitfall">踩坑档案</option>
+              <option value="pitfall">踩坑记录</option>
               <option value="guardrail">机械守卫</option>
             </select>
             <input
               value={title}
               onChange={(e) => setTitle(e.target.value)}
-              placeholder="档案标题..."
-              className="flex-1 rounded-[2px] border border-white/[0.12] bg-[#080809] px-2.5 py-1.5 text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#F4B400]/70 focus:outline-none"
+              placeholder="标题..."
+              className="flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-solid)] focus:outline-none"
             />
           </div>
           <textarea
             value={content}
             onChange={(e) => setContent(e.target.value)}
             rows={4}
-            placeholder="支持 Markdown，提交后生成不可变 v1 修订快照..."
-            className="w-full rounded-[2px] border border-white/[0.12] bg-[#080809] p-2.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-[#F4B400]/70 focus:outline-none"
+            placeholder="支持 Markdown，保存后自动生成 v1 不可变修订快照..."
+            className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] p-2.5 font-mono text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-solid)] focus:outline-none"
           />
           <div className="flex justify-end">
             <button
               type="submit"
               disabled={saving}
-              className="prts-btn prts-chamfer-sm bg-[#F4B400] px-3.5 py-1.5 text-xs font-bold text-black hover:bg-[#fbbf24] disabled:opacity-50"
+              className="ui-btn ui-btn-primary rounded-lg px-3.5 py-1.5 text-xs font-semibold disabled:opacity-50"
             >
-              {saving ? '写入中...' : '写入档案'}
+              {saving ? '保存中...' : '保存记录'}
             </button>
           </div>
         </form>
@@ -190,7 +205,7 @@ export function ContractsPane({
 
       <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3">
         {filtered.length === 0 ? (
-          <div className="py-12 text-center text-xs text-zinc-500">该分类下暂无协议或决策档案</div>
+          <div className="py-12 text-center text-xs text-[var(--text-muted)]">该分类下暂无契约或决策记录</div>
         ) : (
           filtered.map((c) => {
             const detail = details[c.id];
@@ -202,26 +217,26 @@ export function ContractsPane({
             const showDiff = Boolean(diffMode[c.id] && activeRevObj && prevRevObj);
 
             return (
-              <div
-                key={c.id}
-                className="prts-card-hover rounded-[3px] border border-white/[0.09] bg-[#121215] p-3"
-              >
+              <div key={c.id} className="ui-card ui-hover-border rounded-xl p-3">
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <span className={`rounded-[2px] border px-1.5 py-0.5 text-[10px] font-medium ${km.tone}`}>
+                      <span
+                        className="rounded-md border px-1.5 py-0.5 text-[10px] font-medium"
+                        style={km.style}
+                      >
                         {km.label}
                       </span>
-                      <span className="rounded-[2px] bg-white/[0.07] px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
-                        REV.{c.revision || 1}
+                      <span className="rounded-md bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                        v{c.revision || 1}
                       </span>
-                      <span className="truncate text-xs font-semibold text-zinc-100">{c.title}</span>
+                      <span className="truncate text-xs font-semibold text-[var(--text-primary)]">{c.title}</span>
                     </div>
-                    <div className="mt-1 flex items-center gap-2 font-mono text-[10.5px] text-zinc-500 tabular-nums">
+                    <div className="mt-1 flex items-center gap-2 font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
                       <span>{formatClock(c.updated_at)}</span>
                       {c.workspace_id && (
                         <span className="truncate" title={c.workspace_id}>
-                          // {c.workspace_id.split('/').filter(Boolean).pop()}
+                          · {c.workspace_id.split('/').filter(Boolean).pop()}
                         </span>
                       )}
                     </div>
@@ -229,19 +244,19 @@ export function ContractsPane({
                   <button
                     type="button"
                     onClick={() => toggleExpand(c.id)}
-                    className="prts-btn inline-flex shrink-0 items-center gap-1 rounded-[2px] border border-white/[0.09] bg-white/[0.03] px-2 py-1 text-[11px] text-zinc-300 hover:border-[#F4B400]/50 hover:text-[#F4B400]"
+                    className="ui-btn ui-hover-surface inline-flex shrink-0 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-2 py-1 text-[11px] text-[var(--text-secondary)]"
                   >
                     {detail ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-                    {detail ? '收起' : '查阅'}
+                    {detail ? '收起' : '展开'}
                   </button>
                 </div>
 
                 {!detail ? (
-                  <p className="mt-2 line-clamp-2 text-xs text-zinc-400">
+                  <p className="mt-2 line-clamp-2 text-xs text-[var(--text-secondary)]">
                     {c.preview || c.content || ''}
                   </p>
                 ) : (
-                  <div className="mt-3 space-y-2.5 border-t border-white/[0.07] pt-2.5">
+                  <div className="mt-3 space-y-2.5 border-t border-[var(--border-subtle)] pt-2.5">
                     {revisions.length > 1 && (
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-1">
@@ -250,10 +265,10 @@ export function ContractsPane({
                               key={rev.revision}
                               type="button"
                               onClick={() => setSelectedRev((p) => ({ ...p, [c.id]: rev.revision }))}
-                              className={`prts-btn rounded-[2px] border px-2 py-0.5 font-mono text-[10.5px] ${
+                              className={`ui-btn rounded-lg border px-2 py-0.5 font-mono text-[10.5px] ${
                                 rev.revision === activeRev
-                                  ? 'border-[#F4B400]/50 bg-[#F4B400]/15 text-[#F4B400]'
-                                  : 'border-white/[0.07] bg-white/[0.03] text-zinc-400 hover:text-zinc-200'
+                                  ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                                  : 'border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-[var(--text-secondary)]'
                               }`}
                             >
                               v{rev.revision}
@@ -264,35 +279,36 @@ export function ContractsPane({
                           <button
                             type="button"
                             onClick={() => setDiffMode((p) => ({ ...p, [c.id]: !p[c.id] }))}
-                            className={`prts-btn inline-flex items-center gap-1 rounded-[2px] border px-2 py-0.5 text-[11px] ${
+                            className={`ui-btn inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] ${
                               showDiff
-                                ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-300'
-                                : 'border-white/[0.08] bg-white/[0.03] text-zinc-400 hover:text-zinc-200'
+                                ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                                : 'border-[var(--border-subtle)] bg-[var(--bg-surface-2)] text-[var(--text-secondary)]'
                             }`}
                           >
                             <GitCompareArrows className="h-3 w-3" />
-                            差异 v{prevRevObj.revision} → v{activeRev}
+                            对比 v{prevRevObj.revision} → v{activeRev}
                           </button>
                         )}
                       </div>
                     )}
 
                     {activeRevObj?.change_note && (
-                      <div className="text-[11px] text-zinc-400">修订说明：{activeRevObj.change_note}</div>
+                      <div className="text-[11px] text-[var(--text-muted)]">修订说明：{activeRevObj.change_note}</div>
                     )}
 
                     {showDiff && prevRevObj && activeRevObj ? (
-                      <div className="max-h-72 overflow-auto rounded-[2px] border border-white/[0.08] bg-[#070708] p-2 font-mono text-[11px]">
+                      <div className="max-h-72 overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-code)] p-2 font-mono text-[11px]">
                         {computeSimpleLineDiff(prevRevObj.content, activeRevObj.content).map((row, idx) => (
                           <div
                             key={idx}
-                            className={`whitespace-pre-wrap px-1.5 ${
+                            className="whitespace-pre-wrap px-1.5"
+                            style={
                               row.kind === 'add'
-                                ? 'bg-emerald-500/15 text-emerald-300'
+                                ? { background: 'var(--diff-add-bg)', color: 'var(--diff-add-fg)' }
                                 : row.kind === 'del'
-                                  ? 'bg-rose-500/15 text-rose-300'
-                                  : 'text-zinc-400'
-                            }`}
+                                  ? { background: 'var(--diff-del-bg)', color: 'var(--diff-del-fg)' }
+                                  : { color: 'var(--text-secondary)' }
+                            }
                           >
                             {row.kind === 'add' ? '+ ' : row.kind === 'del' ? '- ' : '  '}
                             {row.line}
@@ -300,7 +316,7 @@ export function ContractsPane({
                         ))}
                       </div>
                     ) : (
-                      <div className="max-h-72 overflow-auto rounded-[2px] border border-white/[0.07] bg-[#080809] p-3">
+                      <div className="max-h-72 overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-code)] p-3">
                         <SafeMarkdown content={activeRevObj?.content ?? detail.content} />
                       </div>
                     )}

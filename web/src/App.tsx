@@ -1,22 +1,24 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   Archive,
-  BookMarked,
   ChevronRight,
-  FolderKanban,
+  FileText,
+  Folder,
   FolderPlus,
   GitCompareArrows,
   History,
   Lock,
+  MessageSquare,
+  Moon,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRightClose,
   PanelRightOpen,
   Plus,
-  Radar,
-  Radio,
-  SlidersHorizontal,
-  TerminalSquare,
+  Settings,
+  Sun,
+  Terminal,
   X,
 } from 'lucide-react';
 import { api, formatClock, formatDuration, setCsrfToken } from './lib/api';
@@ -34,25 +36,35 @@ import { SettingsModal } from './components/SettingsModal';
 import { WarRoom } from './components/WarRoom';
 
 type RightTab = 'process' | 'diff' | 'contracts' | 'analytics';
+type ThemeMode = 'dark' | 'light';
 
 function matchStandaloneRunId(): string | null {
   const m = window.location.pathname.match(/^\/runs\/([^/]+)$/);
   return m ? decodeURIComponent(m[1]) : null;
 }
 
-function PrtsEmblem() {
+function getInitialTheme(): ThemeMode {
+  try {
+    const saved = window.localStorage.getItem('ai-hub-theme');
+    if (saved === 'light' || saved === 'dark') return saved;
+  } catch {
+    // ignore
+  }
+  return 'dark';
+}
+
+function BrandMark() {
   return (
-    <svg className="h-6 w-6 shrink-0" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg">
-      <polygon points="14,1.5 26.5,14 14,26.5 1.5,14" stroke="#F4B400" strokeWidth="1.6" fill="#141417" />
-      <polygon points="14,6.5 21.5,14 14,21.5 6.5,14" fill="#F4B400" />
-      <rect x="12.5" y="12.5" width="3" height="3" fill="#080809" />
-    </svg>
+    <div className="ui-btn-primary flex h-7 w-7 shrink-0 items-center justify-center rounded-lg shadow-xs">
+      <Terminal className="h-3.5 w-3.5 stroke-[2.4]" />
+    </div>
   );
 }
 
 export function App() {
   const standaloneRunId = useMemo(() => matchStandaloneRunId(), []);
 
+  const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [authReady, setAuthReady] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
   const [authError, setAuthError] = useState('');
@@ -74,6 +86,15 @@ export function App() {
   const [wsNameInput, setWsNameInput] = useState('');
   const [showSettings, setShowSettings] = useState(false);
   const [toast, setToast] = useState('');
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', theme);
+    try {
+      window.localStorage.setItem('ai-hub-theme', theme);
+    } catch {
+      // ignore
+    }
+  }, [theme]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -97,7 +118,7 @@ export function App() {
             setAuthReady(true);
             return;
           } catch (err) {
-            setAuthError(err instanceof Error ? err.message : '一次性引导码已过期，请使用本地令牌接入');
+            setAuthError(err instanceof Error ? err.message : '一次性引导码已过期，请使用本地令牌登录');
           }
         }
         const sess = await api.getSession();
@@ -213,7 +234,7 @@ export function App() {
       const win = window.open(url, `ai_hub_run_${runId}`, 'width=940,height=740,noopener');
       if (!win) {
         handleInspectRun(runId);
-        showToast('弹窗被浏览器拦截，已自动切至右侧干员终端分屏');
+        showToast('浏览器拦截了弹窗，已在右侧分屏打开过程终端');
       }
     },
     [handleInspectRun, showToast]
@@ -241,29 +262,29 @@ export function App() {
       setShowAddWs(false);
       await refreshHubState();
       setActiveWorkspaceId(res.workspace.id);
-      showToast(`已接入部署目录：${res.workspace.name}`);
+      showToast(`已添加项目目录：${res.workspace.name}`);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '接入目录失败');
+      showToast(err instanceof Error ? err.message : '添加项目目录失败');
     }
   };
 
   const handleCreateConversation = async () => {
     if (!activeWorkspaceId) {
       setShowAddWs(true);
-      showToast('请先在左侧接入项目部署目录');
+      showToast('请先在左侧添加项目目录');
       return;
     }
     try {
       const res = await api.createConversation({
         workspace_id: activeWorkspaceId,
-        title: `作战会话 #${conversations.length + 1}`,
+        title: `新对话 #${conversations.length + 1}`,
         mode: 'war_room',
         lead_adapter_id: 'codex',
       });
       await refreshConversations(activeWorkspaceId);
       setActiveConversationId(res.conversation.id);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : '创建会话失败');
+      showToast(err instanceof Error ? err.message : '创建对话失败');
     }
   };
 
@@ -271,7 +292,7 @@ export function App() {
     try {
       await api.updateConversation(id, { archived: true });
       await refreshConversations(activeWorkspaceId);
-      showToast('已归档作战会话');
+      showToast('已归档对话');
     } catch (err) {
       showToast(err instanceof Error ? err.message : '归档失败');
     }
@@ -287,8 +308,8 @@ export function App() {
 
   if (!authReady) {
     return (
-      <div className="flex h-screen items-center justify-center bg-[#080809] font-mono text-xs uppercase tracking-widest text-zinc-500">
-        PRTS // VERIFYING SESSION...
+      <div className="flex h-screen items-center justify-center text-xs text-[var(--text-muted)]">
+        正在校验本地会话...
       </div>
     );
   }
@@ -307,8 +328,10 @@ export function App() {
 
   if (standaloneRunId) {
     return (
-      <div className="h-screen w-screen overflow-hidden bg-[#080809]">
-        <RunProcessView standalone runId={standaloneRunId} />
+      <div className="h-screen w-screen overflow-hidden p-2.5">
+        <div className="ui-pane h-full overflow-hidden rounded-2xl">
+          <RunProcessView standalone runId={standaloneRunId} />
+        </div>
       </div>
     );
   }
@@ -316,53 +339,64 @@ export function App() {
   const activeRunCount = snapshot?.activeRuns?.length || 0;
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#080809] text-zinc-100">
-      {/* PRTS Tactical Top Bar */}
-      <header className="flex h-12 shrink-0 items-center justify-between border-b border-white/[0.09] bg-[#0e0e10] px-3">
+    <div className="flex h-screen w-screen flex-col gap-2.5 overflow-hidden p-2.5">
+      {/* Native Desktop Top Bar */}
+      <header className="ui-pane flex h-12 shrink-0 items-center justify-between rounded-2xl px-3">
         <div className="flex items-center gap-2.5">
           <button
             type="button"
             onClick={() => setLeftOpen((o) => !o)}
-            title="折叠/展开左侧栏"
-            className="prts-btn rounded-[2px] p-1.5 text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
+            title="折叠/展开左侧边栏"
+            className="ui-btn ui-hover-surface rounded-lg p-1.5 text-[var(--text-secondary)]"
           >
             {leftOpen ? <PanelLeftClose className="h-4 w-4" /> : <PanelLeftOpen className="h-4 w-4" />}
           </button>
 
           <div className="flex items-center gap-2.5">
-            <PrtsEmblem />
+            <BrandMark />
             <div className="flex items-baseline gap-2">
-              <span className="text-sm font-bold tracking-tight text-zinc-100">AI HUB</span>
-              <span className="hidden font-mono text-[10px] uppercase tracking-[0.18em] text-zinc-500 sm:inline">
-                PRTS // v3.0
+              <span className="text-[14px] font-semibold tracking-tight text-[var(--text-primary)]">
+                AI Hub
+              </span>
+              <span className="hidden rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-muted)] sm:inline">
+                v3.0
               </span>
             </div>
           </div>
 
           <span
-            className={`hidden items-center gap-1.5 rounded-[2px] border px-2 py-0.5 font-mono text-[10.5px] sm:inline-flex ${
+            className="hidden items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium sm:inline-flex"
+            style={
               activeRunCount > 0
-                ? 'border-cyan-400/35 bg-cyan-500/10 text-cyan-300'
-                : 'border-white/[0.09] bg-[#141417] text-zinc-400'
-            }`}
+                ? {
+                    background: 'var(--badge-run-bg)',
+                    borderColor: 'var(--badge-run-border)',
+                    color: 'var(--badge-run-fg)',
+                  }
+                : {
+                    background: 'var(--bg-surface-2)',
+                    borderColor: 'var(--border-subtle)',
+                    color: 'var(--text-secondary)',
+                  }
+            }
           >
             <span
               className={`h-1.5 w-1.5 rounded-full ${
-                activeRunCount > 0 ? 'bg-cyan-400 animate-live-dot' : 'bg-emerald-400'
+                activeRunCount > 0 ? 'bg-sky-400 animate-live-dot' : 'bg-emerald-500'
               }`}
             />
-            {activeRunCount > 0 ? `ACTIVE · ${activeRunCount} 干员执行中` : 'SYS.ONLINE · 待命'}
+            {activeRunCount > 0 ? `${activeRunCount} 个任务执行中` : '在线 · 就绪'}
           </span>
         </div>
 
         <div className="flex items-center gap-1.5">
-          {/* Right pane tactical navigation */}
-          <div className="hidden items-center gap-0.5 rounded-[3px] border border-white/[0.09] bg-[#080809] p-0.5 md:flex">
+          {/* Segmented Right Inspector Tabs */}
+          <div className="hidden items-center gap-0.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] p-0.5 md:flex">
             {[
-              { id: 'process', label: '干员终端', icon: TerminalSquare, badge: openRunTabs.length || undefined },
-              { id: 'diff', label: '代码差异', icon: GitCompareArrows },
-              { id: 'contracts', label: '协议档案', icon: BookMarked, badge: snapshot?.contracts?.length || undefined },
-              { id: 'analytics', label: '算力拓扑', icon: Radar },
+              { id: 'process', label: '运行过程', icon: Terminal, badge: openRunTabs.length || undefined },
+              { id: 'diff', label: '代码变更', icon: GitCompareArrows },
+              { id: 'contracts', label: '契约决策', icon: FileText, badge: snapshot?.contracts?.length || undefined },
+              { id: 'analytics', label: '拓扑用量', icon: Activity },
             ].map((item) => {
               const Icon = item.icon;
               const active = rightOpen && rightTab === item.id;
@@ -374,20 +408,16 @@ export function App() {
                     setRightTab(item.id as RightTab);
                     setRightOpen(true);
                   }}
-                  className={`prts-btn inline-flex items-center gap-1.5 rounded-[2px] px-2.5 py-1 text-xs font-medium ${
+                  className={`ui-btn inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium ${
                     active
-                      ? 'bg-[#F4B400] font-semibold text-black'
-                      : 'text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100'
+                      ? 'bg-[var(--bg-surface)] text-[var(--text-primary)] shadow-xs'
+                      : 'text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
                   }`}
                 >
                   <Icon className="h-3.5 w-3.5" />
                   {item.label}
                   {item.badge ? (
-                    <span
-                      className={`rounded-[2px] px-1 font-mono text-[10px] tabular-nums ${
-                        active ? 'bg-black/20 text-black' : 'bg-white/[0.08] text-zinc-300'
-                      }`}
-                    >
+                    <span className="rounded-md bg-[var(--accent-soft)] px-1.5 py-0.2 font-mono text-[10px] text-[var(--accent-text)] tabular-nums">
                       {item.badge}
                     </span>
                   ) : null}
@@ -396,21 +426,32 @@ export function App() {
             })}
           </div>
 
+          {/* 1-Click Theme Switch (OxideTerm Dark <-> 智办 Light) */}
+          <button
+            type="button"
+            onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+            title={theme === 'dark' ? '切换至浅色工作台' : '切换至深色桌面模式'}
+            className="ui-btn ui-hover-surface inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)]"
+          >
+            {theme === 'dark' ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+            <span className="hidden lg:inline">{theme === 'dark' ? '浅色' : '深色'}</span>
+          </button>
+
           <button
             type="button"
             onClick={() => setShowSettings(true)}
-            title="终端配置与多宿主接入"
-            className="prts-btn inline-flex items-center gap-1.5 rounded-[2px] border border-white/[0.1] bg-[#141417] px-2.5 py-1.5 text-xs text-zinc-300 hover:border-[#F4B400]/50 hover:text-[#F4B400]"
+            title="设置与多宿主接入"
+            className="ui-btn ui-hover-surface inline-flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--text-secondary)]"
           >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">终端配置</span>
+            <Settings className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">设置</span>
           </button>
 
           <button
             type="button"
             onClick={() => setRightOpen((o) => !o)}
-            title="折叠/展开右侧检视栏"
-            className="prts-btn rounded-[2px] p-1.5 text-zinc-400 hover:bg-white/[0.06] hover:text-zinc-100"
+            title="折叠/展开右侧面板"
+            className="ui-btn ui-hover-surface rounded-lg p-1.5 text-[var(--text-secondary)]"
           >
             {rightOpen ? <PanelRightClose className="h-4 w-4" /> : <PanelRightOpen className="h-4 w-4" />}
           </button>
@@ -418,73 +459,73 @@ export function App() {
           <button
             type="button"
             onClick={handleLogout}
-            title="锁定终端会话"
-            className="prts-btn rounded-[2px] p-1.5 text-zinc-500 hover:bg-white/[0.06] hover:text-rose-400"
+            title="锁定会话"
+            className="ui-btn ui-hover-surface rounded-lg p-1.5 text-[var(--text-muted)] hover:text-rose-400"
           >
             <Lock className="h-4 w-4" />
           </button>
         </div>
       </header>
 
-      {/* Interruptible PRTS Toast */}
+      {/* Interruptible Toast */}
       {toast && (
-        <div className="prts-toast fixed bottom-5 right-5 z-50 border border-[#F4B400]/45 border-l-2 border-l-[#F4B400] bg-[#121215]/95 px-4 py-2.5 text-xs font-medium text-zinc-100 shadow-2xl backdrop-blur">
+        <div className="ui-pane ui-toast fixed bottom-5 right-5 z-50 rounded-xl px-4 py-2.5 text-xs font-medium text-[var(--text-primary)]">
           {toast}
         </div>
       )}
 
-      {/* Main 3-Column Tactical Layout */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Left Sidebar */}
+      {/* Main 3-Pane Floating Workbench */}
+      <div className="flex min-h-0 flex-1 gap-2.5 overflow-hidden">
+        {/* Left Navigation & Workspace Sidebar */}
         {leftOpen && (
-          <aside className="flex w-64 shrink-0 flex-col border-r border-white/[0.08] bg-[#0c0c0e]">
+          <aside className="ui-pane flex w-64 shrink-0 flex-col overflow-hidden rounded-2xl">
             {/* Workspaces */}
-            <div className="border-b border-white/[0.08] p-3">
+            <div className="border-b border-[var(--border-subtle)] p-3">
               <div className="mb-2 flex items-center justify-between">
-                <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.16em] text-zinc-500">
-                  <FolderKanban className="h-3 w-3 text-[#F4B400]" />
-                  部署目录
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-muted)]">
+                  <Folder className="h-3.5 w-3.5" />
+                  项目目录
                 </span>
                 <button
                   type="button"
                   onClick={() => setShowAddWs((v) => !v)}
-                  className="prts-btn inline-flex items-center gap-1 rounded-[2px] px-1.5 py-0.5 text-[11px] font-medium text-[#F4B400] hover:bg-[#F4B400]/10"
+                  className="ui-btn inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-medium text-[var(--accent-text)] hover:bg-[var(--accent-soft)]"
                 >
                   <FolderPlus className="h-3.5 w-3.5" />
-                  接入
+                  添加
                 </button>
               </div>
 
               {showAddWs && (
                 <form
                   onSubmit={handleAddWorkspace}
-                  className="mb-2.5 space-y-1.5 rounded-[3px] border border-white/[0.1] bg-[#080809] p-2.5"
+                  className="mb-2.5 space-y-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] p-2.5"
                 >
                   <input
                     value={wsPathInput}
                     onChange={(e) => setWsPathInput(e.target.value)}
                     placeholder="/abs/path/to/project"
-                    className="w-full rounded-[2px] border border-white/[0.1] bg-[#121215] px-2 py-1 font-mono text-[11px] text-zinc-100 placeholder:text-zinc-600 focus:border-[#F4B400] focus:outline-none"
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-solid)] focus:outline-none"
                   />
                   <input
                     value={wsNameInput}
                     onChange={(e) => setWsNameInput(e.target.value)}
-                    placeholder="目录代号（可选）"
-                    className="w-full rounded-[2px] border border-white/[0.1] bg-[#121215] px-2 py-1 text-[11px] text-zinc-100 placeholder:text-zinc-600 focus:border-[#F4B400] focus:outline-none"
+                    placeholder="显示名称（可选）"
+                    className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--bg-input)] px-2.5 py-1.5 text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent-solid)] focus:outline-none"
                   />
                   <div className="flex justify-end gap-1 pt-0.5">
                     <button
                       type="button"
                       onClick={() => setShowAddWs(false)}
-                      className="prts-btn rounded-[2px] px-2 py-0.5 text-[11px] text-zinc-400 hover:text-zinc-200"
+                      className="ui-btn rounded-lg px-2 py-1 text-[11px] text-[var(--text-secondary)]"
                     >
                       取消
                     </button>
                     <button
                       type="submit"
-                      className="prts-btn rounded-[2px] bg-[#F4B400] px-2.5 py-0.5 text-[11px] font-bold text-black hover:bg-[#fbbf24]"
+                      className="ui-btn ui-btn-primary rounded-lg px-2.5 py-1 text-[11px] font-semibold"
                     >
-                      确认接入
+                      确认添加
                     </button>
                   </div>
                 </form>
@@ -492,8 +533,8 @@ export function App() {
 
               <div className="space-y-1">
                 {workspaces.length === 0 ? (
-                  <div className="rounded-[2px] border border-dashed border-white/[0.1] p-2.5 text-center text-[11px] text-zinc-500">
-                    尚未接入代码目录
+                  <div className="rounded-xl border border-dashed border-[var(--border-strong)] p-3 text-center text-[11px] text-[var(--text-muted)]">
+                    尚未添加本地项目目录
                   </div>
                 ) : (
                   workspaces.map((ws) => {
@@ -503,13 +544,13 @@ export function App() {
                         key={ws.id}
                         type="button"
                         onClick={() => setActiveWorkspaceId(ws.id)}
-                        className={`prts-btn flex w-full items-center gap-2 rounded-[2px] border-l-2 px-2.5 py-1.5 text-left text-xs ${
+                        className={`ui-btn flex w-full items-center gap-2 rounded-xl px-2.5 py-2 text-left text-xs ${
                           selected
-                            ? 'border-l-[#F4B400] bg-[#18181c] font-semibold text-zinc-100'
-                            : 'border-l-transparent text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
+                            ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent-text)]'
+                            : 'ui-hover-surface text-[var(--text-secondary)]'
                         }`}
                       >
-                        <FolderKanban className={`h-3.5 w-3.5 shrink-0 ${selected ? 'text-[#F4B400]' : 'text-zinc-500'}`} />
+                        <Folder className="h-3.5 w-3.5 shrink-0" />
                         <span className="truncate">{ws.name}</span>
                       </button>
                     );
@@ -518,17 +559,17 @@ export function App() {
               </div>
             </div>
 
-            {/* War Room Sessions */}
+            {/* Conversations */}
             <div className="flex min-h-0 flex-1 flex-col p-3">
               <div className="mb-2 flex items-center justify-between">
-                <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.16em] text-zinc-500">
-                  <Radio className="h-3 w-3 text-[#F4B400]" />
-                  作战会话
+                <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[var(--text-muted)]">
+                  <MessageSquare className="h-3.5 w-3.5" />
+                  对话
                 </span>
                 <button
                   type="button"
                   onClick={handleCreateConversation}
-                  className="prts-btn inline-flex items-center gap-1 rounded-[2px] border border-[#F4B400]/40 bg-[#F4B400]/15 px-2 py-0.5 text-[11px] font-semibold text-[#F4B400] hover:bg-[#F4B400]/25"
+                  className="ui-btn ui-btn-primary inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold"
                 >
                   <Plus className="h-3 w-3" />
                   新建
@@ -537,17 +578,19 @@ export function App() {
 
               <div className="min-h-0 flex-1 space-y-1 overflow-y-auto">
                 {conversations.length === 0 ? (
-                  <div className="py-6 text-center text-[11px] text-zinc-500">点击「新建」开启作战会话</div>
+                  <div className="py-6 text-center text-[11px] text-[var(--text-muted)]">
+                    点击「新建」开始多 Agent 协作
+                  </div>
                 ) : (
                   conversations.map((conv) => {
                     const selected = conv.id === activeConversationId;
                     return (
                       <div
                         key={conv.id}
-                        className={`group flex items-center justify-between gap-1 rounded-[2px] border-l-2 px-2.5 py-2 text-xs ${
+                        className={`group flex items-center justify-between gap-1 rounded-xl px-2.5 py-2 text-xs ${
                           selected
-                            ? 'border-l-[#F4B400] bg-[#18181c] font-medium text-zinc-100'
-                            : 'border-l-transparent text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
+                            ? 'bg-[var(--bg-surface-2)] font-medium text-[var(--text-primary)]'
+                            : 'ui-hover-surface text-[var(--text-secondary)]'
                         }`}
                       >
                         <button
@@ -556,15 +599,15 @@ export function App() {
                           className="min-w-0 flex-1 truncate text-left"
                         >
                           <div className="truncate">{conv.title}</div>
-                          <div className="mt-0.5 font-mono text-[10px] text-zinc-500 tabular-nums">
+                          <div className="mt-0.5 font-mono text-[10px] text-[var(--text-muted)] tabular-nums">
                             {formatClock(conv.updated_at)}
                           </div>
                         </button>
                         <button
                           type="button"
                           onClick={() => handleArchiveConversation(conv.id)}
-                          title="归档会话"
-                          className="prts-btn hidden rounded-[2px] p-1 text-zinc-500 hover:bg-white/[0.08] hover:text-zinc-200 group-hover:inline-flex"
+                          title="归档对话"
+                          className="ui-btn hidden rounded-lg p-1 text-[var(--text-muted)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] group-hover:inline-flex"
                         >
                           <Archive className="h-3 w-3" />
                         </button>
@@ -575,12 +618,12 @@ export function App() {
               </div>
             </div>
 
-            {/* Recent Global Runs */}
-            <div className="border-t border-white/[0.08] p-3">
-              <div className="mb-1.5 flex items-center justify-between font-mono text-[10px] font-semibold uppercase tracking-[0.16em] text-zinc-500">
+            {/* Recent Runs */}
+            <div className="border-t border-[var(--border-subtle)] p-3">
+              <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold text-[var(--text-muted)]">
                 <span className="inline-flex items-center gap-1.5">
-                  <History className="h-3 w-3" />
-                  近期记录 ({snapshot?.recentRuns?.length || 0})
+                  <History className="h-3.5 w-3.5" />
+                  近期任务 ({snapshot?.recentRuns?.length || 0})
                 </span>
               </div>
               <div className="max-h-36 space-y-1 overflow-y-auto">
@@ -591,13 +634,13 @@ export function App() {
                       key={r.id}
                       type="button"
                       onClick={() => handleInspectRun(r.id)}
-                      className="prts-btn flex w-full items-center justify-between gap-2 rounded-[2px] px-2 py-1 text-left text-[11px] text-zinc-400 hover:bg-white/[0.05] hover:text-zinc-100"
+                      className="ui-btn ui-hover-surface flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left text-[11.5px] text-[var(--text-secondary)]"
                     >
                       <span className="flex min-w-0 items-center gap-1.5">
                         <span>{disp.icon}</span>
                         <span className="truncate">{r.title}</span>
                       </span>
-                      <ChevronRight className="h-3 w-3 shrink-0 text-zinc-600" />
+                      <ChevronRight className="h-3 w-3 shrink-0 text-[var(--text-muted)]" />
                     </button>
                   );
                 })}
@@ -606,8 +649,8 @@ export function App() {
           </aside>
         )}
 
-        {/* Center Stage: Unified Eta-Style Tactical War Room */}
-        <main className="min-w-0 flex-1 bg-[#080809]">
+        {/* Center Main Workspace */}
+        <main className="ui-pane min-w-0 flex-1 overflow-hidden rounded-2xl">
           <WarRoom
             workspace={activeWorkspace}
             conversationId={activeConversationId}
@@ -619,20 +662,22 @@ export function App() {
           />
         </main>
 
-        {/* Right Split Inspector */}
+        {/* Right Split Inspector (OxideTerm Editor-Tab Style) */}
         {rightOpen && (
-          <aside className="flex w-[420px] shrink-0 flex-col border-l border-white/[0.08] bg-[#0c0c0e] xl:w-[460px]">
-            <div className="flex items-center gap-1 border-b border-white/[0.08] px-2.5 py-2 md:hidden">
+          <aside className="ui-pane flex w-[420px] shrink-0 flex-col overflow-hidden rounded-2xl xl:w-[460px]">
+            <div className="flex items-center gap-1 border-b border-[var(--border-subtle)] px-2.5 py-2 md:hidden">
               {(['process', 'diff', 'contracts', 'analytics'] as RightTab[]).map((t) => (
                 <button
                   key={t}
                   type="button"
                   onClick={() => setRightTab(t)}
-                  className={`prts-btn rounded-[2px] px-2 py-1 text-[11px] font-medium ${
-                    rightTab === t ? 'bg-[#F4B400] font-semibold text-black' : 'text-zinc-400'
+                  className={`ui-btn rounded-lg px-2.5 py-1 text-[11px] font-medium ${
+                    rightTab === t
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                      : 'text-[var(--text-secondary)]'
                   }`}
                 >
-                  {t === 'process' ? '终端' : t === 'diff' ? '差异' : t === 'contracts' ? '档案' : '拓扑'}
+                  {t === 'process' ? '过程' : t === 'diff' ? '变更' : t === 'contracts' ? '契约' : '拓扑'}
                 </button>
               ))}
             </div>
@@ -640,30 +685,30 @@ export function App() {
             {rightTab === 'process' && (
               <div className="flex min-h-0 flex-1 flex-col">
                 {openRunTabs.length > 0 && (
-                  <div className="flex items-center gap-1 overflow-x-auto border-b border-white/[0.08] bg-[#080809] px-2 py-1.5">
+                  <div className="flex items-center gap-1 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-pane-header)] px-2.5 py-1.5">
                     {openRunTabs.map((rid) => {
                       const run = snapshot?.recentRuns?.find((r) => r.id === rid);
                       const active = rid === activeRunTab;
                       return (
                         <div
                           key={rid}
-                          className={`inline-flex shrink-0 items-center gap-1 rounded-[2px] border px-2 py-1 text-[11px] ${
+                          className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] ${
                             active
-                              ? 'border-[#F4B400]/55 bg-[#F4B400]/15 text-[#F4B400]'
-                              : 'border-white/[0.07] bg-[#121215] text-zinc-400 hover:text-zinc-200'
+                              ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]'
+                              : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)]'
                           }`}
                         >
                           <button
                             type="button"
                             onClick={() => setActiveRunTab(rid)}
-                            className="max-w-[120px] truncate font-medium"
+                            className="max-w-[125px] truncate font-medium"
                           >
                             {run ? `${agentDisplay(run.agent_id).icon} ${run.title}` : rid.slice(0, 12)}
                           </button>
                           <button
                             type="button"
                             onClick={() => handleCloseRunTab(rid)}
-                            className="rounded-[2px] p-0.5 hover:bg-white/[0.1]"
+                            className="rounded p-0.5 hover:bg-black/10"
                           >
                             <X className="h-2.5 w-2.5" />
                           </button>
@@ -684,8 +729,8 @@ export function App() {
                   </div>
                 ) : (
                   <div className="flex-1 space-y-2 overflow-y-auto p-4">
-                    <div className="font-mono text-[10.5px] uppercase tracking-widest text-zinc-500">
-                      SELECT OPERATOR STREAM
+                    <div className="text-xs font-semibold text-[var(--text-muted)]">
+                      选择运行记录查看完整过程
                     </div>
                     {(snapshot?.recentRuns || []).slice(0, 15).map((r) => {
                       const disp = agentDisplay(r.agent_id);
@@ -694,15 +739,17 @@ export function App() {
                           key={r.id}
                           type="button"
                           onClick={() => handleInspectRun(r.id)}
-                          className="prts-btn prts-card-hover flex w-full flex-col rounded-[3px] border border-white/[0.08] bg-[#121215] p-3 text-left"
+                          className="ui-btn ui-card ui-hover-border flex w-full flex-col rounded-xl p-3 text-left"
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span className="truncate text-xs font-medium text-zinc-100">
+                            <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
                               {disp.icon} {r.title}
                             </span>
-                            <span className="shrink-0 font-mono text-[10px] text-zinc-400">{r.status}</span>
+                            <span className="shrink-0 font-mono text-[10.5px] text-[var(--text-muted)]">
+                              {r.status}
+                            </span>
                           </div>
-                          <div className="mt-1 flex items-center gap-2 font-mono text-[10.5px] text-zinc-500 tabular-nums">
+                          <div className="mt-1 flex items-center gap-2 font-mono text-[10.5px] text-[var(--text-muted)] tabular-nums">
                             <span>{formatClock(r.started_at)}</span>
                             <span>{formatDuration(r.duration_ms)}</span>
                             <span>{r.action}</span>

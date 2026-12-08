@@ -24,7 +24,7 @@ function renderInline(text: string): React.ReactNode[] {
     const token = match[0];
     if (token.startsWith('**') && token.endsWith('**')) {
       nodes.push(
-        <strong key={key++} className="font-semibold text-zinc-100">
+        <strong key={key++} className="font-semibold text-[var(--text-primary)]">
           {token.slice(2, -2)}
         </strong>
       );
@@ -32,7 +32,7 @@ function renderInline(text: string): React.ReactNode[] {
       nodes.push(
         <code
           key={key++}
-          className="rounded-[2px] border border-white/[0.08] bg-white/[0.06] px-1.5 py-0.5 font-mono text-[12px] text-[#FDE68A]"
+          className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-1.5 py-0.5 font-mono text-[12px] text-[var(--accent-text)]"
         >
           {token.slice(1, -1)}
         </code>
@@ -46,7 +46,7 @@ function renderInline(text: string): React.ReactNode[] {
             href={m[2]}
             target="_blank"
             rel="noopener noreferrer"
-            className="text-[#F4B400] underline decoration-[#F4B400]/40 underline-offset-2 hover:text-[#FDE68A]"
+            className="text-[var(--accent-text)] underline decoration-[var(--accent-border)] underline-offset-2 hover:opacity-80"
           >
             {m[1]}
           </a>
@@ -68,26 +68,29 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
-    navigator.clipboard?.writeText(code).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
-    }).catch(() => {});
+    navigator.clipboard
+      ?.writeText(code)
+      .then(() => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1600);
+      })
+      .catch(() => {});
   };
 
   return (
-    <div className="my-2.5 overflow-hidden rounded-[3px] border border-white/[0.1] bg-[#070708]">
-      <div className="flex items-center justify-between border-b border-white/[0.07] bg-[#111113] px-3 py-1.5 text-[10.5px] text-zinc-400">
-        <span className="font-mono uppercase tracking-[0.12em] text-zinc-400">{lang || 'CODE'}</span>
+    <div className="my-2.5 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-code)]">
+      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface-2)] px-3 py-1.5 text-[11px] text-[var(--text-muted)]">
+        <span className="font-mono">{lang || 'code'}</span>
         <button
           type="button"
           onClick={handleCopy}
-          className="prts-btn inline-flex items-center gap-1 rounded-[2px] px-1.5 py-0.5 font-mono text-[10.5px] text-zinc-400 hover:bg-white/[0.07] hover:text-zinc-100"
+          className="ui-btn ui-hover-surface inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-[var(--text-secondary)]"
         >
-          {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-          {copied ? 'COPIED' : 'COPY'}
+          {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
+          {copied ? '已复制' : '复制'}
         </button>
       </div>
-      <pre className="max-h-96 overflow-auto p-3 font-mono text-[12px] leading-relaxed text-zinc-200">
+      <pre className="max-h-96 overflow-auto p-3 font-mono text-[12px] leading-relaxed text-[var(--text-primary)]">
         <code>{code}</code>
       </pre>
     </div>
@@ -127,10 +130,10 @@ export function SafeMarkdown({ content, className = '' }: { content: string; cla
       const level = heading[1].length;
       const cls =
         level === 1
-          ? 'mt-4 mb-2 border-l-2 border-[#F4B400] pl-2.5 text-sm font-bold tracking-tight text-zinc-100'
+          ? 'mt-4 mb-2 text-[15px] font-semibold tracking-tight text-[var(--text-primary)]'
           : level === 2
-            ? 'mt-3.5 mb-1.5 text-[13.5px] font-semibold text-zinc-100'
-            : 'mt-2.5 mb-1 text-[13px] font-semibold text-zinc-200';
+            ? 'mt-3.5 mb-1.5 text-[14px] font-semibold text-[var(--text-primary)]'
+            : 'mt-2.5 mb-1 text-[13px] font-semibold text-[var(--text-primary)]';
       blocks.push(
         <div key={key++} className={cls}>
           {renderInline(heading[2])}
@@ -141,7 +144,7 @@ export function SafeMarkdown({ content, className = '' }: { content: string; cla
     }
 
     if (/^[-*_]{3,}\s*$/.test(line.trim())) {
-      blocks.push(<hr key={key++} className="my-3 border-white/[0.08]" />);
+      blocks.push(<hr key={key++} className="my-3 border-[var(--border-subtle)]" />);
       i++;
       continue;
     }
@@ -155,7 +158,7 @@ export function SafeMarkdown({ content, className = '' }: { content: string; cla
       blocks.push(
         <blockquote
           key={key++}
-          className="my-2 border-l-2 border-[#F4B400]/70 bg-[#F4B400]/[0.05] py-1.5 pl-3 pr-2 text-[13px] text-zinc-300"
+          className="my-2 rounded-r-lg border-l-2 border-[var(--accent-solid)] bg-[var(--accent-soft)] py-1.5 pl-3 pr-2.5 text-[13px] text-[var(--text-secondary)]"
         >
           {quoteLines.map((q, idx) => (
             <div key={idx}>{renderInline(q)}</div>
@@ -185,20 +188,20 @@ export function SafeMarkdown({ content, className = '' }: { content: string; cla
         i++;
       }
       blocks.push(
-        <div key={key++} className="my-2.5 overflow-x-auto rounded-[3px] border border-white/[0.09]">
+        <div key={key++} className="my-2.5 overflow-x-auto rounded-xl border border-[var(--border-subtle)]">
           <table className="w-full border-collapse text-left text-[12px]">
-            <thead className="bg-white/[0.04] text-zinc-400">
+            <thead className="bg-[var(--bg-surface-2)] text-[var(--text-secondary)]">
               <tr>
                 {headers.map((h, idx) => (
-                  <th key={idx} className="border-b border-white/[0.08] px-3 py-1.5 font-medium">
+                  <th key={idx} className="border-b border-[var(--border-subtle)] px-3 py-1.5 font-medium">
                     {renderInline(h)}
                   </th>
                 ))}
               </tr>
             </thead>
-            <tbody className="divide-y divide-white/[0.06] text-zinc-300">
+            <tbody className="divide-y divide-[var(--border-subtle)] text-[var(--text-primary)]">
               {bodyRows.map((row, rIdx) => (
-                <tr key={rIdx} className="hover:bg-white/[0.02]">
+                <tr key={rIdx} className="ui-hover-surface">
                   {headers.map((_, cIdx) => (
                     <td key={cIdx} className="px-3 py-1.5">
                       {renderInline(row[cIdx] ?? '')}
@@ -227,7 +230,7 @@ export function SafeMarkdown({ content, className = '' }: { content: string; cla
           <ol
             key={key++}
             start={startNum}
-            className="my-2 list-decimal space-y-1 pl-5 text-[13px] leading-relaxed text-zinc-300"
+            className="my-2 list-decimal space-y-1 pl-5 text-[13px] leading-relaxed text-[var(--text-secondary)]"
           >
             {items.map((item, idx) => (
               <li key={idx}>{renderInline(item)}</li>
@@ -238,7 +241,7 @@ export function SafeMarkdown({ content, className = '' }: { content: string; cla
         blocks.push(
           <ul
             key={key++}
-            className="my-2 list-disc space-y-1 pl-5 text-[13px] leading-relaxed text-zinc-300"
+            className="my-2 list-disc space-y-1 pl-5 text-[13px] leading-relaxed text-[var(--text-secondary)]"
           >
             {items.map((item, idx) => (
               <li key={idx}>{renderInline(item)}</li>
@@ -262,7 +265,7 @@ export function SafeMarkdown({ content, className = '' }: { content: string; cla
       i++;
     }
     blocks.push(
-      <p key={key++} className="my-1.5 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-zinc-200">
+      <p key={key++} className="my-1.5 whitespace-pre-wrap break-words text-[13px] leading-relaxed text-[var(--text-primary)]">
         {renderInline(paraLines.join('\n'))}
       </p>
     );
