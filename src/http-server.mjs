@@ -1,16 +1,29 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { getAdapterDescriptors, PERSONA_PRESETS } from './adapters.mjs';
 import { ConfigError, probeAllClis, saveConfig } from './config.mjs';
 import { createDispatcher, DispatchError } from './dispatch.mjs';
 import { ConflictError, ContractInputError, SessionInputError, USAGE_WINDOWS } from './db.mjs';
 import { killRun } from './runners.mjs';
+import { buildSafeChildEnv, redactSecrets } from './security.mjs';
 import { APP_VERSION } from './version.mjs';
 
 const BODY_LIMIT = 1024 * 1024;
 const SSE_INTERVAL = 120;
+const BOOTSTRAP_TTL = 60_000;
+const DIFF_LIMIT = 256 * 1024;
+const SESSION_COOKIE = 'ai_hub_session';
+const AUTH_REQUIRED = { error: 'Authentication required', code: 'AUTH_REQUIRED' };
+const NO_STORE = { 'Cache-Control': 'no-store' };
+const ASSET_TYPES = new Map([
+  ['.js', 'text/javascript; charset=utf-8'], ['.css', 'text/css; charset=utf-8'],
+  ['.svg', 'image/svg+xml'], ['.png', 'image/png'], ['.woff2', 'font/woff2'],
+  ['.json', 'application/json; charset=utf-8'], ['.map', 'application/json; charset=utf-8'],
+]);
 let currentSessionToken = null;
 
 export function getSessionToken() {
@@ -63,20 +76,43 @@ function readJsonBody(req, res) {
   });
 }
 
-function authorized(req, token) {
-  const matches = (value) => {
-    if (typeof value !== 'string' || value.length !== token.length) return false;
-    const candidate = Buffer.from(value);
-    return candidate.length === token.length && timingSafeEqual(candidate, token);
-  };
-  const { authorization, cookie } = req.headers;
+function tokenMatches(value, token) {
+  if (typeof value !== 'string' || value.length !== token.length) return false;
+  const candidate = Buffer.from(value);
+  return candidate.length === token.length && timingSafeEqual(candidate, token);
+}
+
+function browserSessionId(req) {
+  const prefix = SESSION_COOKIE + '=';
+  return req.headers.cookie?.split(';').map((entry) => entry.trim())
+    .find((entry) => entry.startsWith(prefix))?.slice(prefix.length);
+}
+
+function authorized(req, serviceToken, session) {
+  const { authorization } = req.headers;
   const bearer = authorization?.match(/^Bearer (\S+)$/i)?.[1];
-  if (matches(bearer) || matches(req.headers['x-ai-hub-token'])) return true;
-  return req.method === 'GET' && (cookie?.split(';').some((entry) => {
-    const prefix = 'ai_hub_session=';
-    const pair = entry.trim();
-    return pair.startsWith(prefix) && matches(pair.slice(prefix.length));
-  }) ?? false);
+  if (tokenMatches(bearer, serviceToken) || tokenMatches(req.headers['x-ai-hub-token'], serviceToken)) return true;
+  return Boolean(session && (req.method === 'GET' || req.method === 'HEAD' ||
+    tokenMatches(req.headers['x-ai-hub-csrf'], session.csrfBytes)));
+}
+
+function sessionCookie(sessionId, clear = false) {
+  return SESSION_COOKIE + '=' + sessionId + '; HttpOnly; SameSite=Strict; Path=/' + (clear ? '; Max-Age=0' : '');
+}
+
+function getAsset(webDir, rawPath) {
+  const segments = decodeURIComponent(rawPath).split('/');
+  if (segments.some((segment) => !segment || segment === '.' || segment === '..' || /[\\\x00]/.test(segment))) return null;
+  try {
+    const root = path.join(fs.realpathSync(webDir), 'assets');
+    if (fs.realpathSync(root) !== root) return null;
+    const file = fs.realpathSync(path.join(root, ...segments));
+    if (!file.startsWith(root + path.sep) || !fs.statSync(file).isFile()) return null;
+    return { body: fs.readFileSync(file), type: ASSET_TYPES.get(path.extname(file)) ?? 'application/octet-stream' };
+  } catch (err) {
+    if (['ENOENT', 'ENOTDIR', 'ELOOP', 'EACCES'].includes(err.code)) return null;
+    throw err;
+  }
 }
 
 function publishAuth(dataDir, port, token) {
@@ -105,16 +141,110 @@ function eventData(name, payload) {
   return `event: ${name}\ndata: ${JSON.stringify(payload)}\n\n`;
 }
 
+function workspaceDiff(root) {
+  const options = { cwd: root, encoding: 'utf8', timeout: 5000, shell: false,
+    stdio: ['ignore', 'pipe', 'ignore'], env: buildSafeChildEnv('probe') };
+  const git = (...args) => execFileSync('git', [
+    '--no-pager', '--no-optional-locks', '-c', 'core.fsmonitor=false', ...args,
+  ], options);
+  try {
+    if (git('rev-parse', '--is-inside-work-tree').trim() !== 'true') throw new Error('Outside worktree');
+  } catch {
+    return { is_git: false, branch: '', files: [], diff_text: '' };
+  }
+  const branch = git('branch', '--show-current').trim();
+  const status = git('status', '--porcelain=v1', '-z', '--untracked-files=all', '--no-renames').split('\0').filter(Boolean);
+  let base = 'HEAD';
+  try {
+    git('rev-parse', '--verify', 'HEAD');
+  } catch (err) {
+    if (err.status !== 128) throw err;
+    base = git('hash-object', '-t', 'tree', '--stdin').trim();
+  }
+  const diff = (...args) => git('diff', '--no-ext-diff', '--no-textconv', '--no-renames', ...args, base, '--');
+  const counts = new Map(diff('--numstat', '-z').split('\0').filter(Boolean).map((line) => {
+    const [, added, deleted, file] = /^([^\t]+)\t([^\t]+)\t([\s\S]+)$/.exec(line);
+    return [file, { added: Number(added) || 0, deleted: Number(deleted) || 0 }];
+  }));
+  const files = status.map((line) => {
+    const file = line.slice(3);
+    return { path: redactSecrets(file), status: line.slice(0, 2), ...(counts.get(file) ?? { added: 0, deleted: 0 }) };
+  });
+  let rawDiff;
+  let truncated = false;
+  try {
+    rawDiff = diff();
+  } catch (err) {
+    if (err.code !== 'ENOBUFS') throw err;
+    // Discard the incomplete line before redacting a truncated Git response.
+    rawDiff = err.stdout.slice(0, err.stdout.lastIndexOf('\n') + 1);
+    truncated = true;
+  }
+  const bytes = Buffer.from(redactSecrets(rawDiff));
+  const diff_text = new TextDecoder().decode(bytes.subarray(0, DIFF_LIMIT), { stream: true });
+  return { is_git: true, branch, files, diff_text, truncated: truncated || bytes.length > DIFF_LIMIT };
+}
+
 export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboardHtmlPath,
-  dispatch = createDispatcher({ db, getConfig }), cancelJob = (id) => db.cancelAgentJob(id) }) {
+  dispatch = createDispatcher({ db, getConfig }), cancelJob = (id) => db.cancelAgentJob(id), submitTurn }) {
   const sseClients = new Set();
+  const conversationStreams = new Set();
+  const bootstrapTokens = new Map();
+  const browserSessions = new Map();
+  const webDir = path.resolve(process.env.AI_HUB_WEB_DIR || [
+    fileURLToPath(new URL('./web', import.meta.url)),
+    fileURLToPath(new URL('../dist/web', import.meta.url)),
+  ].find((dir) => fs.existsSync(path.join(dir, 'index.html'))) || fileURLToPath(new URL('../dist/web', import.meta.url)));
   const requestedPort = getConfig().httpPort || 19889;
   let port = requestedPort;
-  let sessionToken;
+  let serviceToken;
   let tokenBytes;
   let stateTimer;
   let logTimer;
   let pendingLogs = [];
+
+  const createBootstrapToken = () => {
+    const now = Date.now();
+    for (const [token, expiry] of bootstrapTokens) if (expiry <= now) bootstrapTokens.delete(token);
+    const token = randomBytes(32).toString('hex');
+    const expiresAt = now + BOOTSTRAP_TTL;
+    bootstrapTokens.set(token, expiresAt);
+    return { token, expiresAt, url: `http://127.0.0.1:${port}/?bootstrap=${token}` };
+  };
+  const issueSession = (res, oldSessionId) => {
+    browserSessions.delete(oldSessionId);
+    const sessionId = randomBytes(32).toString('hex');
+    const csrfToken = randomBytes(32).toString('hex');
+    browserSessions.set(sessionId, { csrfToken, csrfBytes: Buffer.from(csrfToken) });
+    return sendJson(res, 200, { ok: true, csrfToken }, { ...NO_STORE, 'Set-Cookie': sessionCookie(sessionId) });
+  };
+
+  const streamConversation = (res, id, afterSeq) => {
+    let history = db.listConversationEvents(id, { afterSeq });
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive',
+    });
+    const push = (event) => {
+      if (event.conversation_id !== id || event.seq <= afterSeq) return;
+      afterSeq = event.seq;
+      res.write(`id: ${event.seq}\n` + eventData('conversation_event', event));
+    };
+    // SQLite queries and replay run synchronously on the same thread as event producers.
+    while (history.length) {
+      for (const event of history) push(event);
+      if (history.length < 200) break;
+      history = db.listConversationEvents(id, { afterSeq });
+    }
+    db.on('conversation_event', push);
+    conversationStreams.add(res);
+    res.write(': connected\n\n');
+    const heartbeat = setInterval(() => res.write(': ping\n\n'), 20_000).unref();
+    res.once('close', () => {
+      clearInterval(heartbeat);
+      db.off('conversation_event', push);
+      conversationStreams.delete(res);
+    });
+  };
 
   const buildSnapshot = () => {
     const config = getConfig();
@@ -160,28 +290,61 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
     if (!['127.0.0.1', 'localhost', `127.0.0.1:${port}`, `localhost:${port}`].includes(host)) {
       return sendJson(res, 403, { error: 'Forbidden host', code: 'FORBIDDEN' });
     }
-    if (origin !== undefined && origin !== `http://127.0.0.1:${port}` && origin !== `http://localhost:${port}`) {
+    const requestOrigin = `http://${host.includes(':') ? host : `${host}:${port}`}`;
+    if (origin !== undefined && origin !== requestOrigin) {
       return sendJson(res, 403, { error: 'Forbidden origin', code: 'FORBIDDEN' });
     }
 
     try {
-      const { pathname, searchParams } = new URL(req.url || '/', 'http://127.0.0.1');
-      if (pathname.startsWith('/api/') && !authorized(req, tokenBytes)) {
-        return sendJson(res, 401, { error: 'Authentication required', code: 'AUTH_REQUIRED' });
+      const rawPath = (req.url || '/').split('?', 1)[0];
+      if (!rawPath.startsWith('/') || rawPath.startsWith('//')) return sendJson(res, 404, { error: 'Not found' });
+      if (rawPath.startsWith('/assets/')) {
+        const asset = req.method === 'GET' && getAsset(webDir, rawPath.slice('/assets/'.length));
+        if (!asset) return sendJson(res, 404, { error: 'Not found' });
+        res.writeHead(200, { 'Content-Type': asset.type, 'X-Content-Type-Options': 'nosniff' });
+        return res.end(asset.body);
+      }
+      const { pathname, searchParams } = new URL(req.url || '/', requestOrigin);
+      const sessionId = browserSessionId(req);
+      const session = browserSessions.get(sessionId);
+      const authEntry = req.method === 'POST' && ['/api/auth/exchange', '/api/auth/login'].includes(pathname);
+
+      if (req.method === 'GET' && pathname === '/api/auth/session') {
+        const state = session ? { authenticated: true, csrfToken: session.csrfToken } : { authenticated: false };
+        return sendJson(res, 200, state, NO_STORE);
+      }
+      if (authEntry) {
+        const body = await readJsonBody(req, res);
+        if (body === undefined) return;
+        if (pathname === '/api/auth/exchange') {
+          const expiresAt = bootstrapTokens.get(body?.bootstrap_token);
+          bootstrapTokens.delete(body?.bootstrap_token);
+          if (expiresAt === undefined || expiresAt <= Date.now()) return sendJson(res, 401, AUTH_REQUIRED, NO_STORE);
+        } else if (!tokenMatches(body?.token, tokenBytes)) {
+          return sendJson(res, 401, AUTH_REQUIRED, NO_STORE);
+        }
+        return issueSession(res, sessionId);
+      }
+      if (pathname.startsWith('/api/') && !authorized(req, tokenBytes, session)) {
+        return sendJson(res, 401, AUTH_REQUIRED, NO_STORE);
+      }
+      if (req.method === 'POST' && pathname === '/api/auth/logout') {
+        browserSessions.delete(sessionId);
+        return sendJson(res, 200, { ok: true }, { ...NO_STORE, 'Set-Cookie': sessionCookie('', true) });
       }
 
-      if (req.method === 'GET' && pathname === '/') {
-        const htmlPath = getDashboardHtmlPath();
+      if (req.method === 'GET' && (pathname === '/' || /^\/runs\/[^/]+$/.test(pathname))) {
+        const index = path.join(webDir, 'index.html');
+        const htmlPath = fs.existsSync(index) ? index : getDashboardHtmlPath();
         if (!htmlPath || !fs.existsSync(htmlPath)) {
           res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
           return res.end('Dashboard bundle not built yet.');
         }
-        const html = fs.readFileSync(htmlPath, 'utf8').replace(/<\/head>/i,
-          `<meta name="ai-hub-token" content="${sessionToken}"></head>`);
+        const html = fs.readFileSync(htmlPath);
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
-          'Cache-Control': 'no-store',
-          'Set-Cookie': `ai_hub_session=${sessionToken}; HttpOnly; SameSite=Strict; Path=/`,
+          ...NO_STORE,
+          'Referrer-Policy': 'no-referrer',
         });
         return res.end(html);
       }
@@ -247,9 +410,15 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
         return;
       }
 
-      const conversationRoute = pathname.match(/^\/api\/v3\/conversations\/([^/]+)(?:\/(turns|events))?$/);
+      const conversationRoute = pathname.match(/^\/api\/v3\/conversations\/([^/]+)(?:\/(turns|events|stream))?$/);
       const jobRoute = pathname.match(/^\/api\/v3\/jobs\/([^/]+)\/cancel$/);
+      const diffRoute = pathname.match(/^\/api\/v3\/workspaces\/([^/]+)\/diff$/);
       if (req.method === 'GET') {
+        if (diffRoute) {
+          const workspace = db.getWorkspace(decodeURIComponent(diffRoute[1]));
+          if (!workspace) throw new SessionInputError('Workspace not found', 404);
+          return sendJson(res, 200, workspaceDiff(workspace.root_path));
+        }
         if (pathname === '/api/v3/workspaces') {
           return sendJson(res, 200, { workspaces: db.listWorkspaces() });
         }
@@ -265,16 +434,28 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
         }
         if (conversationRoute && conversationRoute[2] !== 'turns') {
           const id = decodeURIComponent(conversationRoute[1]);
-          if (conversationRoute[2] === 'events') {
+          if (['events', 'stream'].includes(conversationRoute[2])) {
+            const stream = conversationRoute[2] === 'stream';
             const cursor = searchParams.get('after_seq') ?? '0';
-            if (!/^\d+$/.test(cursor)) throw new SessionInputError('Invalid after_seq query parameter');
-            const events = db.listConversationEvents(id, { afterSeq: Number(cursor) });
+            const lastEventId = (stream ? req.headers['last-event-id'] : undefined) ?? '0';
+            if (![cursor, lastEventId].every((value) => /^\d+$/.test(value) && Number.isSafeInteger(Number(value)))) {
+              throw new SessionInputError('Invalid after_seq cursor');
+            }
+            const afterSeq = Math.max(Number(cursor), Number(lastEventId));
+            if (stream) return streamConversation(res, id, afterSeq);
+            const events = db.listConversationEvents(id, { afterSeq });
             return sendJson(res, 200, { events });
           }
           const detail = db.getConversation(id);
           if (!detail) throw new SessionInputError('Conversation not found', 404);
           return sendJson(res, 200, detail);
         }
+      }
+
+      if (req.method === 'PATCH' && conversationRoute && !conversationRoute[2]) {
+        const body = await readJsonBody(req, res);
+        if (body === undefined) return;
+        return sendJson(res, 200, { conversation: db.updateConversation(decodeURIComponent(conversationRoute[1]), body) });
       }
 
       if (req.method === 'POST' && pathname.startsWith('/api/')) {
@@ -290,7 +471,7 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
           if (!body || typeof body !== 'object' || Array.isArray(body)) {
             throw new SessionInputError('Input must be an object');
           }
-          const result = db.submitTurn({ ...body, conversation_id: decodeURIComponent(conversationRoute[1]) });
+          const result = submitTurn({ ...body, conversation_id: decodeURIComponent(conversationRoute[1]) });
           return sendJson(res, result.duplicate ? 200 : 201, result);
         }
         if (jobRoute) {
@@ -359,17 +540,17 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
     server.on('error', onBindError);
     server.once('listening', () => {
       server.off('error', onBindError);
-      sessionToken = randomBytes(32).toString('hex');
-      tokenBytes = Buffer.from(sessionToken);
+      serviceToken = randomBytes(32).toString('hex');
+      tokenBytes = Buffer.from(serviceToken);
       let cleanupAuth;
       try {
-        cleanupAuth = publishAuth(dataDir, port, sessionToken);
+        cleanupAuth = publishAuth(dataDir, port, serviceToken);
       } catch (err) {
         server.close();
         skipped(err);
         return;
       }
-      currentSessionToken = sessionToken;
+      currentSessionToken = serviceToken;
       // Remove this session file before the database exit handler releases the data directory.
       process.prependOnceListener('exit', cleanupAuth);
       db.on('state_changed', onStateChanged);
@@ -380,6 +561,7 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
       resolve({
         server,
         port,
+        createBootstrapToken,
         close: () => {
           process.off('exit', cleanupAuth);
           cleanupAuth();
@@ -392,6 +574,9 @@ export function startHttpServer({ db, dataDir, getConfig, setConfig, getDashboar
           pendingLogs = [];
           for (const res of sseClients) res.end();
           sseClients.clear();
+          for (const res of conversationStreams) res.end();
+          bootstrapTokens.clear();
+          browserSessions.clear();
           const closed = new Promise((resolveClose) => server.close(resolveClose));
           server.closeAllConnections();
           return closed;

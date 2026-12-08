@@ -42,12 +42,19 @@ async function main() {
     }
     const client = await ensureCoreConnected({ dataDir, httpPort, requireHttp: true });
     const { httpUrl, canonicalDataDir, pid } = client.hello;
-    client.close();
+    let bootstrap;
+    try {
+      bootstrap = await client.request('core.createBootstrapToken');
+    } finally {
+      client.close();
+    }
     console.log(`AI Hub core is running (PID ${pid}) at ${httpUrl}`);
     console.log(`Auth file ${path.join(canonicalDataDir, 'hub-auth.json')}`);
-    if (!args.includes('--no-open')) {
-      const browser = spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', [httpUrl], { stdio: 'ignore' });
-      browser.on('error', (err) => console.error(`Open ${httpUrl} in your browser (${err.message})`));
+    if (args.includes('--no-open')) {
+      console.log(bootstrap.url);
+    } else {
+      const browser = spawn(process.platform === 'darwin' ? 'open' : 'xdg-open', [bootstrap.url], { stdio: 'ignore' });
+      browser.on('error', (err) => console.error(`Open ${bootstrap.url} in your browser (${err.message})`));
       browser.unref();
     }
     return;

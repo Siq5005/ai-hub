@@ -11,6 +11,7 @@ import { collectAntigravityUsage, collectDshSessionUsage } from './usage-collect
 const usageWindows = new Map([['24h', 1], ['7d', 7], ['30d', 30], ['all', null]]);
 export const USAGE_WINDOWS = [...usageWindows.keys()];
 export const CONTRACT_KINDS = Object.freeze(['contract', 'decision', 'pitfall', 'guardrail']);
+export const TERMINAL_JOB_STATES = Object.freeze(['succeeded', 'failed', 'timeout', 'cancelled']);
 const historicalUsageFilter = `
   execution_kind != 'demo' AND usage_state = 'unknown'
   AND status IN ('succeeded', 'failed', 'timeout', 'cancelled')
@@ -564,10 +565,10 @@ export class HubDatabase extends EventEmitter {
     else this.#openLogPems.delete(runId);
     const safeLine = redactSecrets(text).slice(0, 4000);
     if (!safeLine) return;
-    this.db.prepare(`
+    const { lastInsertRowid } = this.db.prepare(`
       INSERT INTO run_logs (run_id, ts, stream, line) VALUES (?, ?, ?, ?)
     `).run(runId, now, stream, safeLine);
-    this.emit('run_log', { runId, ts: now, stream, line: safeLine });
+    this.emit('run_log', { id: Number(lastInsertRowid), runId, ts: now, stream, line: safeLine });
   }
 
   updateRunTokens(runId, tokensIn, tokensOut) {
@@ -967,7 +968,7 @@ export class HubDatabase extends EventEmitter {
 
   getConversation(id) {
     return this.#transaction(() => {
-      const conversation = this.db.prepare('SELECT * FROM conversations WHERE id = ?').get(id);
+      const conversation = this.getConversationRecord(id);
       if (!conversation) return null;
       const turns = this.db.prepare('SELECT * FROM turns WHERE conversation_id = ? ORDER BY seq').all(id);
       const messages = this.db.prepare('SELECT * FROM messages WHERE conversation_id = ? ORDER BY rowid').all(id);
@@ -980,22 +981,48 @@ export class HubDatabase extends EventEmitter {
     }, { readOnly: true });
   }
 
-  submitTurn(input) {
+  getConversationRecord(id) {
+    return this.db.prepare('SELECT * FROM conversations WHERE id = ?').get(id) ?? null;
+  }
+
+  getTurn(id) {
+    return this.db.prepare('SELECT * FROM turns WHERE id = ?').get(id) ?? null;
+  }
+
+  updateConversation(id, input) {
+    const { title, archived } = sessionInput(input, [], ['title']);
+    if (title !== undefined && !title.trim()) throw new SessionInputError('title must be a non-empty string');
+    if (archived !== undefined && typeof archived !== 'boolean') {
+      throw new SessionInputError('archived must be a boolean');
+    }
+    const conversation = this.db.prepare(`
+      UPDATE conversations SET title = coalesce(?, title), archived = coalesce(?, archived), updated_at = ?
+      WHERE id = ? RETURNING *
+    `).get(title === undefined ? null : redactSecrets(title), archived === undefined ? null : Number(archived), Date.now(), id);
+    if (!conversation) throw new SessionInputError('Conversation not found', 404);
+    return conversation;
+  }
+
+  submitTurn(input, { jobs: requestedJobs = [], options } = {}) {
     const { conversation_id, prompt, idempotency_key = '', agent_id = '' } =
       sessionInput(input, ['conversation_id', 'prompt'], ['idempotency_key', 'agent_id']);
     const safePrompt = redactSecrets(prompt);
-    const payloadHash = crypto.createHash('sha256').update(JSON.stringify({ prompt: safePrompt, agent_id })).digest('hex');
+    const hash = (payload) => crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+    const payloadHash = hash({ prompt, agent_id, ...options });
     const result = this.#transaction(() => {
       if (idempotency_key) {
         const turn = this.db.prepare('SELECT * FROM turns WHERE conversation_id = ? AND idempotency_key = ?')
           .get(conversation_id, idempotency_key);
         if (turn) {
-          if (turn.payload_hash !== payloadHash) {
+          // Alpha stored a hash of the redacted prompt, so only unchanged prompts can be matched safely.
+          const legacyMatch = prompt === safePrompt && options?.mode === 'chat' && !options.explicitTargets &&
+            options.resume && !options.use_worktree && !options.high_risk && turn.payload_hash === hash({ prompt, agent_id });
+          if (turn.payload_hash !== payloadHash && !legacyMatch) {
             throw new ConflictError('Idempotency key already used with a different payload');
           }
           const message = this.db.prepare("SELECT * FROM messages WHERE turn_id = ? AND role = 'user' ORDER BY rowid LIMIT 1")
             .get(turn.id);
-          return { turn, message, duplicate: true };
+          return { turn, message, jobs: this.#getTurnJobs(turn.id), duplicate: true };
         }
       }
       if (!this.db.prepare('SELECT 1 FROM conversations WHERE id = ?').get(conversation_id)) {
@@ -1011,9 +1038,10 @@ export class HubDatabase extends EventEmitter {
         INSERT INTO messages (id, conversation_id, turn_id, role, agent_id, content, created_at, updated_at)
         VALUES (?, ?, ?, 'user', ?, ?, ?, ?) RETURNING *
       `).get(`msg_${crypto.randomUUID()}`, conversation_id, turn.id, agent_id, safePrompt, now, now);
+      const jobs = requestedJobs.map((job) => this.createAgentJob({ ...job, conversation_id, turn_id: turn.id }));
       this.db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(now, conversation_id);
       const event = this.#insertConversationEvent({ conversation_id, turn_id: turn.id, type: 'message.final', payload: message, ts: now });
-      return { turn, message, event, duplicate: false };
+      return { turn, message, jobs, event, duplicate: false };
     });
     if (!result.duplicate) this.emit('conversation_event', result.event);
     return result;
@@ -1058,20 +1086,97 @@ export class HubDatabase extends EventEmitter {
     return this.db.prepare('SELECT * FROM agent_jobs WHERE id = ?').get(id) ?? null;
   }
 
-  cancelAgentJob(id) {
+  #getTurnJobs(turnId) {
+    return this.db.prepare('SELECT * FROM agent_jobs WHERE turn_id = ? ORDER BY rowid').all(turnId);
+  }
+
+  #jobEvent(job, type, payload) {
+    return this.#insertConversationEvent({
+      conversation_id: job.conversation_id, turn_id: job.turn_id, job_id: job.id,
+      run_id: job.run_id ?? '', type, payload,
+    });
+  }
+
+  startAgentJob(id, run) {
     const { job, event } = this.#transaction(() => {
+      const job = this.updateAgentJob(id, { run_id: run.id, status: 'running', started_at: run.started_at });
+      return { job, event: this.#jobEvent(job, 'job.state', job) };
+    });
+    this.emit('conversation_event', event);
+    return job;
+  }
+
+  finishAgentJob(id, { run, status = run?.status ?? 'failed', summary = run?.summary || run?.error_text || '', session } = {}) {
+    const { job, events } = this.#transaction(() => {
       const current = this.getAgentJob(id);
       if (!current) throw new SessionInputError('Job not found', 404);
-      if (['succeeded', 'failed', 'timeout', 'cancelled'].includes(current.status)) return { job: current };
-      const job = this.updateAgentJob(id, { status: 'cancelled', finished_at: Date.now() });
-      const event = this.#insertConversationEvent({
-        conversation_id: job.conversation_id, turn_id: job.turn_id, job_id: id,
-        run_id: job.run_id ?? '', type: 'job.cancelled', payload: job,
+      if (TERMINAL_JOB_STATES.includes(current.status)) return { job: current, events: [] };
+      const now = Date.now();
+      const job = this.updateAgentJob(id, { run_id: current.run_id ?? run?.id ?? null, status, summary,
+        finished_at: run?.finished_at ?? now });
+      if (session && run?.thread_id) this.setAdapterSession({
+        ...session, native_session_id: run.thread_id, last_run_id: run.id,
       });
-      return { job, event };
+      const tokens = { input: run?.tokens_in ?? 0, output: run?.tokens_out ?? 0 };
+      const content = run?.output_text || job.summary;
+      const events = [this.#jobEvent(job, 'job.state', { ...job, tokens, content })];
+      if (status === 'cancelled') events.push(this.#jobEvent(job, 'job.cancelled', job));
+      const jobs = this.#getTurnJobs(job.turn_id);
+      if (jobs.some((entry) => !TERMINAL_JOB_STATES.includes(entry.status))) return { job, events };
+      const turn = this.db.prepare(`
+        UPDATE turns SET status = ?, finished_at = ? WHERE id = ? AND status = 'running' RETURNING *
+      `).get(jobs.find((entry) => entry.status === 'failed')?.status ??
+        jobs.find((entry) => entry.status === 'timeout')?.status ??
+        jobs.find((entry) => entry.status === 'cancelled')?.status ?? 'succeeded', now, job.turn_id);
+      if (!turn) return { job, events };
+      const results = jobs.map((entry) => {
+        const terminalEvent = entry.id === id ? events[0] : this.db.prepare(`
+          SELECT payload_json FROM conversation_events
+          WHERE conversation_id = ? AND job_id = ? AND type = 'job.state' ORDER BY seq DESC LIMIT 1
+        `).get(entry.conversation_id, entry.id);
+        const state = JSON.parse(terminalEvent?.payload_json ?? '{}');
+        const output = !state.content && entry.run_id ? this.getRun(entry.run_id)?.output_text : '';
+        return {
+          job_id: entry.id, run_id: state.run_id ?? entry.run_id, agent_id: entry.agent_id,
+          status: entry.status, summary: entry.summary, tokens: state.tokens ?? { input: 0, output: 0 },
+          content: state.content || output || entry.summary,
+        };
+      });
+      const addMessage = (role, content, metadata, result) => {
+        const message = this.db.prepare(`
+          INSERT INTO messages (id, conversation_id, turn_id, role, agent_id, job_id, run_id,
+            content, metadata_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
+        `).get(`msg_${crypto.randomUUID()}`, job.conversation_id, turn.id, role, result?.agent_id ?? '',
+          result?.job_id ?? '', result?.run_id ?? '', content, safeJson(metadata), now, now);
+        events.push(this.#insertConversationEvent({
+          conversation_id: job.conversation_id, turn_id: turn.id, job_id: message.job_id,
+          run_id: message.run_id, type: 'message.final', payload: message, ts: now,
+        }));
+      };
+      if (jobs.length > 1 && jobs.every((entry) => entry.role === 'blind')) {
+        addMessage('blind_compare', results.map((entry) => `## ${entry.agent_id}\n\n${entry.content}`).join('\n\n'),
+          { results });
+      } else {
+        for (const { content, ...entry } of results) addMessage('assistant', content, entry, entry);
+      }
+      this.db.prepare('UPDATE conversations SET updated_at = ? WHERE id = ?').run(now, job.conversation_id);
+      return { job, events };
     });
-    if (event) this.emit('conversation_event', event);
+    for (const event of events) this.emit('conversation_event', event);
     return job;
+  }
+
+  recoverAgentJobs() {
+    const jobs = this.db.prepare("SELECT id, run_id FROM agent_jobs WHERE status IN ('queued', 'running') ORDER BY rowid").all();
+    for (const job of jobs) {
+      const run = this.getRun(job.run_id);
+      this.finishAgentJob(job.id, { run, status: TERMINAL_JOB_STATES.includes(run?.status) ? run.status : 'failed',
+        summary: run?.summary || run?.error_text || 'Core restarted before the job completed' });
+    }
+  }
+
+  cancelAgentJob(id) {
+    return this.finishAgentJob(id, { status: 'cancelled', summary: 'Job cancelled' });
   }
 
   #insertConversationEvent({

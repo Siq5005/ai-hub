@@ -16,11 +16,13 @@ const PLUGIN_ROOT = path.resolve(process.env.AI_HUB_TEST_PLUGIN_ROOT || fileURLT
 const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const CLI = path.join(REPO_ROOT, 'bin', 'ai-hub.mjs');
 const START_SCRIPT = path.join(PLUGIN_ROOT, 'bin', 'start-server.sh');
+const fromBuild = (name) => import(pathToFileURL(path.join(PLUGIN_ROOT, 'dist', `${name}.mjs`)).href);
 const SKIP_HTTP_CHECK = process.env.AI_HUB_SKIP_HTTP_CHECK === '1';
 const TMP_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-hub test-'));
 const SPAWN_LOG = path.join(TMP_DIR, 'cli-invocations');
 const CODEX_PID = path.join(TMP_DIR, 'codex-held-pid');
 const RELEASE_CODEX = path.join(TMP_DIR, 'release-codex');
+const RELEASE_DSH = path.join(TMP_DIR, 'release-dsh');
 const DATA_DIR = path.join(TMP_DIR, 'data');
 const DSH_SESSIONS_DIR = path.join(TMP_DIR, 'dsh-sessions');
 const ANTIGRAVITY_BRAIN_DIR = path.join(TMP_DIR, 'antigravity-brain');
@@ -101,6 +103,14 @@ fs.writeFileSync(
   `#!/usr/bin/env bash
 printf 'dsh\n' >> ${shellArg(SPAWN_LOG)}
 if [ "$1" = "--version" ]; then echo "dsh 4.1-flash-mock"; exit 0; fi
+if [[ "$*" == *HOLD_DSH_TEST* ]]; then
+  for ((attempt = 0; attempt < 100; attempt++)); do
+    if [ -f ${shellArg(RELEASE_DSH)} ]; then break; fi
+    sleep 0.1
+  done
+  echo 'Independent DSH plan'
+  exit 0
+fi
 if echo "$*" | grep -q "ASYNC_WAIT_TEST"; then
   echo "Simulating 2s async scan..." >&2
   sleep 2
@@ -411,7 +421,7 @@ function checkV3Database(HubDatabase, ConflictError) {
     assert.equal(first.duplicate, false);
     assert.equal(first.turn.seq, 1);
     assert.equal(first.turn.payload_hash, createHash('sha256')
-      .update(JSON.stringify({ prompt: running.prompt, agent_id: input.agent_id })).digest('hex'));
+      .update(JSON.stringify({ prompt, agent_id: input.agent_id })).digest('hex'));
     assert.equal(first.turn.user_prompt, running.prompt);
     assert.equal(first.message.role, 'user');
     assert.equal(first.message.content, running.prompt);
@@ -420,7 +430,7 @@ function checkV3Database(HubDatabase, ConflictError) {
 
     const secondary = new HubDatabase(dataDir);
     try {
-      assert.deepEqual(secondary.submitTurn(input), { turn: first.turn, message: first.message, duplicate: true });
+      assert.deepEqual(secondary.submitTurn(input), { turn: first.turn, message: first.message, jobs: [], duplicate: true });
       for (const fields of [{ prompt: 'Different content' }, { agent_id: 'dsh' }]) {
         assert.throws(() => secondary.submitTurn({ ...input, ...fields }),
           (err) => err instanceof ConflictError && err.status === 409 && err.code === 'CONFLICT');
@@ -904,65 +914,501 @@ async function checkHttpContractRoutes(request) {
   console.log('✓ Authenticated HTTP contract writes, conflict responses, immutable revisions and filtered lists');
 }
 
-async function checkV3HttpRoutes(request, createJob) {
+function simulatedHttpRequest(server, host, serviceToken) {
+  return (method, url, body, headers = { 'x-ai-hub-token': serviceToken }) => new Promise((resolve) => {
+    const req = Readable.from(Array.isArray(body) ? body : body === undefined || body === null ? [] : [JSON.stringify(body)]);
+    Object.assign(req, { method, url, headers: { host, ...headers } });
+    const res = {
+      writeHead(status, responseHeaders) {
+        Object.assign(this, { status, headers: responseHeaders, headersSent: true });
+      },
+      end(data, sent) {
+        sent?.();
+        const isJson = this.headers['Content-Type'].startsWith('application/json');
+        resolve({ status: this.status, headers: this.headers, body: isJson ? JSON.parse(data) : String(data),
+          destroyed: req.destroyed });
+      },
+    };
+    server.emit('request', req, res);
+  });
+}
+
+function liveHttpRequest(origin, serviceToken) {
+  return async (method, route, body, headers = { authorization: 'Bearer ' + serviceToken }) => {
+    const response = await fetch(origin + route, {
+      method, headers, body: body == null ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(5000),
+    });
+    return {
+      status: response.status, headers: Object.fromEntries(response.headers),
+      body: response.headers.get('content-type')?.startsWith('application/json')
+        ? await response.json() : await response.text(),
+    };
+  };
+}
+
+async function checkBrowserAuth(request, createBootstrap, origin, serviceToken) {
+  const page = await request('GET', '/', null, {});
+  assert.equal(page.status, 200);
+  assert.equal(page.headers['set-cookie'] ?? page.headers['Set-Cookie'], undefined);
+  assert.ok(!page.body.includes(serviceToken));
+  assert.doesNotMatch(page.body, /<meta[^>]+name=["']ai-hub-token/);
+  const session = '/api/auth/session';
+  const exchange = '/api/auth/exchange';
+  const login = '/api/auth/login';
+  const logout = '/api/auth/logout';
+  assert.deepEqual((await request('GET', session)).body, { authenticated: false });
+  assert.deepEqual((await request('GET', session, null, { cookie: 'ai_hub_session=' + serviceToken })).body,
+    { authenticated: false });
+  assert.equal((await request('POST', login, { token: 'wrong' }, {})).status, 401);
+  const bootstrap = await createBootstrap();
+  assert.equal(new URL(bootstrap.url).searchParams.get('bootstrap'), bootstrap.token);
+  assert.equal(new URL(bootstrap.url).origin, origin);
+  assert.ok(bootstrap.expiresAt > Date.now() && bootstrap.expiresAt <= Date.now() + 60_000);
+  assert.notEqual(bootstrap.token, serviceToken);
+  const input = { bootstrap_token: bootstrap.token };
+  const denied = await request('POST', exchange, input, { origin: origin.replace('127.0.0.1', 'localhost') });
+  assert.equal(denied.status, 403);
+  const exchanges = await Promise.all([request('POST', exchange, input, { origin }), request('POST', exchange, input, { origin })]);
+  assert.deepEqual(exchanges.map(({ status }) => status).sort(), [200, 401]);
+  assert.equal(exchanges.find(({ status }) => status === 401).body.code, 'AUTH_REQUIRED');
+  const signedIn = exchanges.find(({ status }) => status === 200);
+  const signedInCookie = signedIn.headers['Set-Cookie'] ?? signedIn.headers['set-cookie'];
+  assert.match(signedInCookie, /^ai_hub_session=[a-f0-9]{64}; HttpOnly; SameSite=Strict; Path=\/$/);
+  const cookie = signedInCookie.split(';', 1)[0];
+  const { csrfToken } = signedIn.body;
+  assert.match(csrfToken, /^[a-f0-9]{64}$/);
+  assert.notEqual(csrfToken, serviceToken);
+  assert.ok(!cookie.includes(serviceToken) && !cookie.includes(csrfToken));
+  assert.deepEqual(signedIn.body, { ok: true, csrfToken });
+  const browser = { cookie, origin };
+  const writeHeaders = { ...browser, 'x-ai-hub-csrf': csrfToken };
+  assert.deepEqual((await request('GET', session, null, browser)).body, { authenticated: true, csrfToken });
+  assert.equal((await request('GET', '/api/state', null, browser)).status, 200);
+  for (const [method, route] of [
+    ['POST', '/api/v3/workspaces'], ['PATCH', '/api/v3/conversations/missing'], ['DELETE', '/api/v3/workspaces/missing'],
+    ['POST', logout],
+  ]) {
+    assert.equal((await request(method, route, {}, browser)).body.code, 'AUTH_REQUIRED');
+  }
+  const manual = await request('POST', login, { token: serviceToken }, { origin });
+  assert.equal(manual.status, 200);
+  assert.ok(manual.body.csrfToken && manual.body.csrfToken !== csrfToken);
+  assert.equal((await request('POST', '/api/v3/workspaces', {}, { ...browser, 'x-ai-hub-csrf': manual.body.csrfToken })).status, 401);
+  const workspace = { root_path: path.join(TMP_DIR, 'csrf-workspace'), name: 'CSRF workspace' };
+  assert.equal((await request('POST', '/api/v3/workspaces', workspace, writeHeaders)).status, 200);
+  const ended = await request('POST', logout, {}, writeHeaders);
+  assert.equal(ended.status, 200);
+  assert.match(ended.headers['Set-Cookie'] ?? ended.headers['set-cookie'], /Max-Age=0/);
+  assert.deepEqual((await request('GET', session, null, browser)).body, { authenticated: false });
+  assert.equal((await request('GET', '/api/state', null, browser)).status, 401);
+}
+
+async function eventually(check) {
+  const deadline = Date.now() + 5000;
+  do {
+    const result = await check();
+    if (result) return result;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  } while (Date.now() < deadline);
+  assert.fail('Timed out waiting for the expected state');
+}
+
+async function openConversationStream({ server, origin, token, route, headers = {} }) {
+  const events = [];
+  let buffer = '';
+  const append = (text) => {
+    buffer += text;
+    let boundary;
+    while ((boundary = buffer.indexOf('\n\n')) !== -1) {
+      const frame = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      const lines = frame.split('\n');
+      const data = lines.find((line) => line.startsWith('data: '));
+      if (!data) continue;
+      const event = JSON.parse(data.slice(6));
+      assert.ok(lines.includes('event: conversation_event'));
+      assert.ok(lines.includes('id: ' + event.seq));
+      events.push(event);
+    }
+  };
+  const auth = { authorization: 'Bearer ' + token, ...headers };
+  if (server) {
+    const res = Object.assign(new EventEmitter(), {
+      writeHead(status, headers) {
+        assert.equal(status, 200);
+        assert.match(headers['Content-Type'], /^text\/event-stream/);
+      },
+      write: append,
+      end() { this.emit('close'); },
+    });
+    const req = Object.assign(Readable.from([]), { method: 'GET', url: route,
+      headers: { ...auth, host: new URL(origin).host } });
+    server.emit('request', req, res);
+    return { events, close: () => res.end() };
+  }
+  const controller = new AbortController();
+  const response = await fetch(origin + route, {
+    headers: auth, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
+  });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type'), /^text\/event-stream/);
+  const read = (async () => {
+    try {
+      for await (const text of response.body.pipeThrough(new TextDecoderStream())) append(text);
+    } catch (err) {
+      if (!controller.signal.aborted) throw err;
+    }
+  })();
+  read.catch(() => {});
+  return { events, async close() { controller.abort(); await read; } };
+}
+
+async function checkWarRoom(request, openStream, dataDir) {
   const workspaces = '/api/v3/workspaces';
   const conversations = '/api/v3/conversations';
-  for (const [method, route] of [
-    ['GET', workspaces], ['POST', workspaces], ['GET', conversations], ['POST', conversations],
-    ['GET', `${conversations}/missing`], ['GET', `${conversations}/missing/events`],
-    ['POST', `${conversations}/missing/turns`], ['POST', '/api/v3/jobs/missing/cancel'],
-  ]) {
-    assert.equal((await request(method, route, {}, {})).status, 401);
-  }
-  const createdWorkspace = await request('POST', workspaces, { root_path: TMP_DIR, name: 'HTTP workspace' });
-  assert.equal(createdWorkspace.status, 200);
-  const { workspace } = createdWorkspace.body;
-  assert.ok((await request('GET', workspaces)).body.workspaces.some(({ id }) => id === workspace.id));
-  assert.equal((await request('POST', workspaces, { root_path: 'relative', name: 'invalid' })).status, 400);
-  assert.equal((await request('POST', conversations, { workspace_id: 'missing', title: 'Invalid' })).status, 404);
-  const created = await request('POST', conversations, { workspace_id: workspace.id, title: 'HTTP conversation' });
+  const workspaceRoot = path.join(TMP_DIR, 'war-room-workspace');
+  const otherRoot = path.join(TMP_DIR, 'war-room-other');
+  fs.mkdirSync(workspaceRoot);
+  fs.mkdirSync(otherRoot);
+  const workspace = async (root_path) => (await request('POST', workspaces, { root_path, name: 'HTTP workspace' })).body.workspace;
+  const ws = await workspace(workspaceRoot);
+  const other = await workspace(otherRoot);
+  const created = await request('POST', conversations, { workspace_id: ws.id, title: 'War Room', lead_adapter_id: 'codex' });
   assert.equal(created.status, 201);
   const { conversation } = created.body;
-  const route = `${conversations}/${conversation.id}`;
-  assert.deepEqual((await request('GET', `${conversations}?workspace_id=${workspace.id}`)).body, { conversations: [conversation] });
+  const route = conversations + '/' + conversation.id;
+  const submit = (body) => request('POST', route + '/turns', body);
+  const get = async () => (await request('GET', route)).body;
+  const events = async () => (await request('GET', route + '/events')).body.events;
+  const countCodex = () => fs.readFileSync(SPAWN_LOG, 'utf8').split('\n').filter((line) => line === 'codex-task').length;
+  const resultFor = (id) => eventually(async () => {
+    const state = await get();
+    const turn = state.turns.find((entry) => entry.id === id);
+    if (!turn || turn.status === 'running') return;
+    return { ...state, turn, turnJobs: state.jobs.filter((job) => job.turn_id === id),
+      results: state.messages.filter((message) => message.turn_id === id && message.role !== 'user') };
+  });
+  const run = async (body) => {
+    const response = await submit(body);
+    assert.equal(response.status, 201, JSON.stringify(response.body));
+    return resultFor(response.body.turn.id);
+  };
 
-  const input = { prompt: `Review ${SECRET_FIXTURES[0]}`, idempotency_key: 'http-turn', conversation_id: 'ignored' };
-  const submitted = await request('POST', `${route}/turns`, input);
-  assert.equal(submitted.status, 201);
-  const { turn, message, event, duplicate } = submitted.body;
-  assert.equal(duplicate, false);
-  assert.equal(turn.conversation_id, conversation.id);
-  assert.equal(message.content, 'Review [REDACTED]');
-  const repeated = await request('POST', `${route}/turns`, input);
-  assert.deepEqual([repeated.status, repeated.body], [200, { turn, message, duplicate: true }]);
-  const conflict = await request('POST', `${route}/turns`, { ...input, prompt: 'Different prompt' });
-  assert.equal(conflict.status, 409);
-  assert.equal(conflict.body.code, 'CONFLICT');
-  assert.equal(typeof conflict.body.error, 'string');
-  assert.equal((await request('POST', `${route}/turns`, { prompt: true })).status, 400);
-  const detail = await request('GET', route);
-  assert.equal(detail.body.conversation.id, conversation.id);
-  assert.deepEqual(detail.body.turns, [turn]);
-  assert.deepEqual(detail.body.messages, [message]);
-  assert.equal(detail.body.lastSeq, event.seq);
-  assert.deepEqual((await request('GET', `${route}/events`)).body, { events: [event] });
-  assert.deepEqual((await request('GET', `${route}/events?after_seq=${event.seq}`)).body, { events: [] });
-  assert.equal((await request('GET', `${route}/events?after_seq=-1`)).status, 400);
-  assert.equal((await request('GET', `${conversations}/missing/events`)).status, 404);
-  assert.equal((await request('GET', `${conversations}/missing`)).status, 404);
-  assert.equal((await request('POST', '/api/v3/jobs/missing/cancel', {})).status, 404);
-  if (createJob) {
-    const job = createJob({ conversation_id: conversation.id, turn_id: turn.id,
-      adapter_id: 'codex', agent_id: 'codex', action: 'codex_exec' });
-    const cancel = () => request('POST', `/api/v3/jobs/${job.id}/cancel`, {});
-    const cancelled = await cancel();
-    assert.equal(cancelled.status, 200);
-    assert.equal(cancelled.body.job.status, 'cancelled');
-    assert.deepEqual((await cancel()).body, cancelled.body);
-    assert.deepEqual((await request('GET', `${route}/events?after_seq=${event.seq}`)).body.events.map(({ type }) => type),
-      ['job.cancelled']);
+  for (const [method, target] of [
+    ['GET', workspaces], ['POST', workspaces], ['GET', conversations], ['POST', conversations],
+    ['GET', route], ['GET', route + '/events'], ['GET', route + '/stream'],
+    ['POST', route + '/turns'], ['PATCH', route], ['GET', workspaces + '/' + ws.id + '/diff'],
+  ]) {
+    assert.equal((await request(method, target, null, {})).status, 401);
   }
-  console.log('✓ Authenticated v3 workspace, conversation, idempotent turn, cursor and job cancellation routes');
+  assert.equal((await request('POST', workspaces, { root_path: 'relative', name: 'Invalid' })).status, 400);
+  assert.equal((await request('POST', conversations, { workspace_id: 'missing', title: 'Invalid' })).status, 404);
+  assert.equal((await request('GET', conversations + '/missing/events')).status, 404);
+  assert.equal((await request('GET', conversations + '/missing/stream')).status, 404);
+  assert.equal((await request('GET', route + '/stream?after_seq=-1')).status, 400);
+  assert.equal((await request('GET', conversations + '/missing')).status, 404);
+  assert.equal((await request('PATCH', route, { archived: 'false' })).status, 400);
+  const renamed = await request('PATCH', route, { title: 'Renamed War Room', archived: true });
+  assert.deepEqual([renamed.body.conversation.title, renamed.body.conversation.archived], ['Renamed War Room', 1]);
+  assert.deepEqual((await request('GET', conversations + '?workspace_id=' + ws.id)).body, { conversations: [] });
+  assert.equal((await request('PATCH', route, { archived: false })).body.conversation.archived, 0);
+  for (const body of [{ prompt: true }, { prompt: 'Invalid mode', mode: 'unknown' },
+    { prompt: 'Invalid targets', targets: [] }, { prompt: 'Duplicate targets', targets: ['codex', 'codex'] },
+    { prompt: 'Invalid resume', resume: 'false' }]) {
+    assert.equal((await submit(body)).status, 400);
+  }
+
+  const prompt = 'Review ' + SECRET_FIXTURES[0];
+  const input = { prompt, mode: 'plan', idempotency_key: 'http-turn', conversation_id: 'path-takes-precedence' };
+  const startCount = countCodex();
+  const submissions = await Promise.all([submit(input), submit(input)]);
+  assert.deepEqual(submissions.map(({ status }) => status).sort(), [200, 201]);
+  const first = submissions.find(({ status }) => status === 201).body;
+  const repeated = submissions.find(({ status }) => status === 200).body;
+  assert.equal(first.duplicate, false);
+  assert.equal(repeated.duplicate, true);
+  assert.equal(first.turn.conversation_id, conversation.id);
+  assert.equal(first.message.content, 'Review [REDACTED]');
+  assert.deepEqual(repeated.jobs.map(({ id }) => id), first.jobs.map(({ id }) => id));
+  assert.deepEqual(repeated.message, first.message);
+  for (const changes of [{ prompt: prompt + 'a' }, { mode: 'inspect' }, { targets: ['dsh'] },
+    { resume: false }, { use_worktree: true }, { high_risk: true }]) {
+    const conflict = await submit({ ...input, ...changes });
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.body.code, 'CONFLICT');
+  }
+  const firstEnd = await resultFor(first.turn.id);
+  const [assistant] = firstEnd.results;
+  assert.equal(countCodex(), startCount + 1);
+  assert.equal(firstEnd.turn.status, 'succeeded');
+  assert.equal(firstEnd.turnJobs[0].status, 'succeeded');
+  assert.equal(assistant.role, 'assistant');
+  assert.match(assistant.content, /Mock Codex Plan/);
+  assert.equal(assistant.run_id, firstEnd.turnJobs[0].run_id);
+  assert.deepEqual(firstEnd.sessions.map(({ workspace_id, native_session_id, permission_level, last_run_id }) =>
+    [workspace_id, native_session_id, permission_level, last_run_id]),
+  [[ws.id, 'thr_mock_987654', 'read-only', assistant.run_id]]);
+  const firstEvents = await events();
+  assert.equal(firstEvents[0].seq, first.event.seq);
+  assert.deepEqual(firstEvents.filter(({ type }) => type === 'job.state').map((event) => JSON.parse(event.payload_json).status),
+    ['running', 'succeeded']);
+  const runDetail = (await request('GET', '/api/runs/' + assistant.run_id)).body;
+  const logs = firstEvents.filter(({ type }) => type === 'log.append');
+  assert.deepEqual(logs.map(({ log_id }) => log_id), runDetail.logs.map(({ id }) => id));
+  assert.equal(logs[0].run_id, assistant.run_id);
+  assert.equal(JSON.parse(logs[0].payload_json).preview, runDetail.logs[0].line.slice(0, 500));
+  assert.deepEqual(firstEvents.filter(({ type }) => type === 'usage.reported').map(({ payload_json }) => JSON.parse(payload_json)),
+    [{ tokens_in: 1234, tokens_out: 456 }]);
+  assert.equal(firstEvents.at(-1).type, 'message.final');
+  assert.ok(!JSON.stringify(firstEvents).includes(SECRET_FIXTURES[0]));
+
+  const replay = await openStream(route + '/stream?after_seq=' + first.event.seq);
+  let disconnectedAt;
+  try {
+    await eventually(() => replay.events.length >= firstEvents.length - 1);
+    assert.deepEqual(replay.events, firstEvents.slice(1));
+    const second = await run({ prompt: 'Follow up', mode: 'plan' });
+    assert.match(second.results[0].content, /resumed_thr=yes/);
+    assert.equal(second.sessions[0].last_run_id, second.turnJobs[0].run_id);
+    await eventually(() => replay.events.at(-1)?.turn_id === second.turn.id && replay.events.at(-1)?.type === 'message.final');
+    disconnectedAt = replay.events.at(-1).seq;
+  } finally {
+    await replay.close();
+  }
+  const review = await run({ prompt: 'Follow-up review', mode: 'review', high_risk: true });
+  assert.equal(review.turnJobs[0].action, 'codex_review');
+  assert.match(review.results[0].content, /resumed_thr=yes[\s\S]*sandbox=read-only/);
+  const reconnect = await openStream(route + '/stream?after_seq=' + disconnectedAt);
+  try {
+    const catchup = (await events()).filter(({ seq }) => seq > disconnectedAt);
+    await eventually(() => reconnect.events.length >= catchup.length);
+    assert.deepEqual(reconnect.events, catchup);
+    const write = await run({ prompt: 'Execute in the same workspace', mode: 'exec', use_worktree: true });
+    assert.equal(write.turnJobs[0].action, 'codex_exec');
+    assert.match(write.results[0].content, /sandbox=workspace-write worktree=yes/);
+    assert.doesNotMatch(write.results[0].content, /resumed_thr/);
+    assert.equal(write.sessions.find(({ permission_level }) => permission_level === 'workspace-write').workspace_id, ws.id);
+    await eventually(() => reconnect.events.at(-1)?.turn_id === write.turn.id && reconnect.events.at(-1)?.type === 'message.final');
+    assert.deepEqual(reconnect.events, (await events()).filter(({ seq }) => seq > disconnectedAt));
+    assert.equal(replay.events.at(-1).seq, disconnectedAt);
+  } finally {
+    await reconnect.close();
+  }
+
+  const raw = new DatabaseSync(path.join(dataDir, 'hub.sqlite'));
+  try {
+    raw.prepare('UPDATE conversations SET workspace_id = ? WHERE id = ?').run(other.id, conversation.id);
+    const freshWorkspace = await run({ prompt: 'Plan in the other workspace', mode: 'plan' });
+    assert.doesNotMatch(freshWorkspace.results[0].content, /resumed_thr/);
+    assert.equal(freshWorkspace.sessions.filter(({ permission_level }) => permission_level === 'read-only').length, 2);
+    raw.prepare('UPDATE conversations SET workspace_id = ? WHERE id = ?').run(ws.id, conversation.id);
+  } finally {
+    raw.close();
+  }
+  const forced = await run({ prompt: 'Start a fresh thread', mode: 'plan', resume: false });
+  assert.doesNotMatch(forced.results[0].content, /resumed_thr/);
+
+  const heldCount = countCodex();
+  fs.rmSync(RELEASE_CODEX, { force: true });
+  fs.rmSync(CODEX_PID, { force: true });
+  const held = await submit({ prompt: 'HOLD_CODEX_TEST', mode: 'exec' });
+  try {
+    const blocked = await run({ prompt: 'Write lock failure', mode: 'exec' });
+    assert.equal(blocked.turn.status, 'failed');
+    assert.equal(blocked.turnJobs[0].run_id, null);
+    assert.match(blocked.results[0].content, /已有 Codex 写任务/);
+    assert.deepEqual((await events()).filter(({ turn_id, type }) => turn_id === blocked.turn.id && type === 'job.state')
+      .map(({ payload_json }) => JSON.parse(payload_json).status), ['failed']);
+  } finally {
+    fs.writeFileSync(RELEASE_CODEX, '');
+    try {
+      await resultFor(held.body.turn.id);
+    } finally {
+      fs.rmSync(RELEASE_CODEX, { force: true });
+      fs.rmSync(CODEX_PID, { force: true });
+    }
+  }
+  assert.equal(countCodex(), heldCount + 1);
+
+  const beforeBlind = (await get()).sessions;
+  const blindSubmission = await submit({ prompt: 'HOLD_DSH_TEST Compare independent plans', mode: 'blind_plan' });
+  assert.equal(blindSubmission.status, 201);
+  assert.deepEqual(blindSubmission.body.jobs.map(({ action, status }) => [action, status]),
+    [['codex_plan', 'running'], ['dsh_inspect', 'running']]);
+  const [codexJob] = blindSubmission.body.jobs;
+  try {
+    const state = await eventually(async () => {
+      const detail = await get();
+      if (detail.jobs.find(({ id }) => id === codexJob.id)?.status === 'succeeded') return detail;
+    });
+    assert.equal(state.jobs.find(({ id }) => id === blindSubmission.body.jobs[1].id).status, 'running');
+    assert.equal((await request('POST', '/api/clear', {})).status, 200);
+    assert.equal((await request('GET', '/api/runs/' + codexJob.run_id)).status, 404);
+  } finally {
+    fs.writeFileSync(RELEASE_DSH, '');
+  }
+  const blind = await resultFor(blindSubmission.body.turn.id);
+  assert.equal(blind.turn.status, 'succeeded');
+  assert.deepEqual(blind.sessions, beforeBlind);
+  assert.deepEqual(blind.results.map(({ role }) => role), ['blind_compare']);
+  assert.match(blind.results[0].content, /Mock Codex Plan[\s\S]*Independent DSH plan/);
+  assert.doesNotMatch(blind.results[0].content, /resumed_thr/);
+  const comparison = JSON.parse(blind.results[0].metadata_json).results;
+  assert.deepEqual(comparison.map(({ job_id, run_id, agent_id, status }) => [job_id, run_id, agent_id, status]),
+    blind.turnJobs.map(({ id, run_id, agent_id }) => [id, agent_id === 'codex' ? codexJob.run_id : run_id, agent_id, 'succeeded']));
+  assert.deepEqual(comparison[0].tokens, { input: 1234, output: 456 });
+  assert.ok(comparison.every(({ summary }) => summary));
+
+  const explicit = await run({ prompt: '@codex Check the contract', targets: ['dsh'], mode: 'review' });
+  assert.deepEqual(explicit.turnJobs.map(({ action }) => action), ['dsh_inspect']);
+  const everyone = await run({ prompt: '@all Review the plan', mode: 'inspect' });
+  assert.deepEqual(everyone.turnJobs.map(({ action }) => action), ['codex_plan', 'dsh_inspect']);
+  assert.deepEqual(everyone.results.map(({ role }) => role), ['assistant', 'assistant']);
+
+  const dsh = await submit({ prompt: '@dsh SLEEP_TEST' });
+  assert.equal(dsh.body.jobs[0].agent_id, 'dsh');
+  const cancel = () => request('POST', '/api/v3/jobs/' + dsh.body.jobs[0].id + '/cancel', {});
+  const cancelled = await cancel();
+  assert.equal(cancelled.body.job.status, 'cancelled');
+  assert.equal((await resultFor(dsh.body.turn.id)).turn.status, 'cancelled');
+  assert.deepEqual((await cancel()).body, cancelled.body);
+  assert.equal((await request('POST', '/api/v3/jobs/missing/cancel', {})).status, 404);
+  console.log('✓ War Room dispatch, resume and isolation, idempotency, blind comparison, lock failure, cancellation and SSE cursor');
+}
+
+async function checkWorkspaceDiff(request) {
+  const root = path.join(TMP_DIR, 'git-diff-fixture');
+  const outside = path.join(TMP_DIR, 'non-git-fixture');
+  fs.mkdirSync(root);
+  fs.mkdirSync(outside);
+  const git = (...args) => execFileSync('git', args, { cwd: root, stdio: 'pipe' });
+  git('init', '-b', 'diff-test');
+  const changed = 'a file.txt';
+  const file = path.join(root, changed);
+  fs.writeFileSync(file, 'original\n');
+  git('add', '--', changed);
+  const workspaceRoute = async (root_path) => {
+    const { workspace } = (await request('POST', '/api/v3/workspaces', { root_path, name: 'Diff fixture' })).body;
+    return '/api/v3/workspaces/' + workspace.id + '/diff';
+  };
+  const route = await workspaceRoute(root);
+  fs.appendFileSync(file, 'uncommitted change\n');
+  const initial = (await request('GET', route)).body;
+  assert.deepEqual(initial.files, [{ path: changed, status: 'AM', added: 2, deleted: 0 }]);
+  assert.match(initial.diff_text, /\+uncommitted change/);
+  git('-c', 'user.name=AI Hub Test', '-c', 'user.email=test@example.com', '-c', 'commit.gpgsign=false', 'commit', '-m', 'Fixture');
+  fs.writeFileSync(file, 'replacement\n');
+  git('add', '--', changed);
+  fs.appendFileSync(file, SECRET_FIXTURES[0] + '\n');
+  fs.writeFileSync(path.join(root, 'untracked.txt'), 'untracked\n');
+  const diff = await request('GET', route);
+  assert.equal(diff.status, 200);
+  assert.deepEqual(diff.body.files, [
+    { path: changed, status: 'MM', added: 2, deleted: 1 },
+    { path: 'untracked.txt', status: '??', added: 0, deleted: 0 },
+  ]);
+  assert.equal(diff.body.branch, 'diff-test');
+  assert.equal(diff.body.is_git, true);
+  assert.equal(diff.body.truncated, false);
+  assert.match(diff.body.diff_text, /-original\n\+replacement\n\+\[REDACTED\]/);
+  fs.appendFileSync(file, '界'.repeat(100_000) + '\n');
+  const large = (await request('GET', route)).body;
+  assert.equal(large.truncated, true);
+  assert.ok(Buffer.byteLength(large.diff_text) <= 256 * 1024);
+  assert.ok(!large.diff_text.includes(SECRET_FIXTURES[0]));
+  assert.deepEqual((await request('GET', await workspaceRoute(outside))).body,
+    { is_git: false, branch: '', files: [], diff_text: '' });
+  assert.equal((await request('GET', '/api/v3/workspaces/missing/diff')).status, 404);
+  console.log('✓ Workspace Git status and numstat, diff redaction and byte cap, and non-Git fallback');
+}
+
+async function checkStep2Http(saveConfig) {
+  const { startCore } = await fromBuild('core-daemon');
+  const { HubDatabase } = await fromBuild('db');
+  const dataDir = path.join(TMP_DIR, 'step-2-core');
+  const webDir = path.join(TMP_DIR, 'react-fixture');
+  const previousWebDir = process.env.AI_HUB_WEB_DIR;
+  const originalListen = http.Server.prototype.listen;
+  const index = path.join(webDir, 'index.html');
+  const assets = path.join(webDir, 'assets');
+  fs.mkdirSync(assets, { recursive: true });
+  fs.writeFileSync(index, '<!doctype html><main>React fixture</main>');
+  fs.writeFileSync(path.join(assets, 'entry.js'), 'console.log("fixture")');
+  fs.writeFileSync(path.join(assets, 'style.css'), 'main { display: block }');
+  fs.writeFileSync(path.join(webDir, 'private.txt'), 'outside the assets directory');
+  fs.symlinkSync(path.join(webDir, 'private.txt'), path.join(assets, 'escape.js'));
+  saveConfig(dataDir, { codex: { bin: mockCodex }, dsh: { bin: mockDsh }, httpPort: 29789 });
+  const previousDb = new HubDatabase(dataDir);
+  let interrupted;
+  try {
+    const workspace = previousDb.upsertWorkspace({ root_path: TMP_DIR, name: 'Restart workspace' });
+    const conversation = previousDb.createConversation({ workspace_id: workspace.id, title: 'Interrupted turn' });
+    interrupted = previousDb.submitTurn({ conversation_id: conversation.id, prompt: 'Unfinished turn' }, {
+      jobs: [{ agent_id: 'codex', adapter_id: 'codex', action: 'codex_plan' }],
+    });
+    const run = previousDb.createRun({ agentId: 'codex', action: 'codex_plan', title: 'Unfinished run', prompt: 'Interrupted' });
+    previousDb.startAgentJob(interrupted.jobs[0].id, run);
+  } finally {
+    previousDb.close();
+  }
+  let server;
+  let core;
+  try {
+    process.env.AI_HUB_WEB_DIR = webDir;
+    if (SKIP_HTTP_CHECK) {
+      http.Server.prototype.listen = function () {
+        server = this;
+        queueMicrotask(() => this.emit('listening'));
+        return this;
+      };
+    }
+    try {
+      core = await startCore({ dataDir, useSocket: false });
+    } finally {
+      http.Server.prototype.listen = originalListen;
+    }
+    const { httpUrl: origin } = core.hello;
+    assert.ok(origin, core.hello.httpError);
+    const recovered = core.request('core.getConversation', { id: interrupted.turn.conversation_id });
+    assert.equal(recovered.turns[0].status, 'failed');
+    assert.equal(recovered.jobs[0].status, 'failed');
+    assert.equal(recovered.messages.at(-1).role, 'assistant');
+    const { token } = JSON.parse(fs.readFileSync(path.join(dataDir, 'hub-auth.json')));
+    const request = server ? simulatedHttpRequest(server, new URL(origin).host, token) : liveHttpRequest(origin, token);
+    await checkBrowserAuth(request, () => core.request('core.createBootstrapToken'), origin, token);
+    assert.equal((await request('GET', '/', null, {})).body, fs.readFileSync(index, 'utf8'));
+    assert.equal((await request('GET', '/runs/run_fixture', null, {})).body, fs.readFileSync(index, 'utf8'));
+    for (const [name, type] of [['entry.js', 'text/javascript'], ['style.css', 'text/css']]) {
+      const asset = await request('GET', '/assets/' + name, null, {});
+      assert.equal(asset.status, 200);
+      assert.equal(asset.body, fs.readFileSync(path.join(assets, name), 'utf8'));
+      assert.ok((asset.headers['Content-Type'] ?? asset.headers['content-type']).startsWith(type));
+    }
+    for (const url of ['/assets/../../etc/passwd', '/assets/%2e%2e%2fprivate.txt', '/assets/escape.js']) {
+      assert.ok([403, 404].includes((await request('GET', url, null, {})).status));
+    }
+    fs.unlinkSync(index);
+    const fallback = await request('GET', '/runs/run_fixture', null, {});
+    assert.equal(fallback.status, 200);
+    assert.ok(fallback.body.includes('AI 三家数据中台'));
+    assert.ok(!fallback.body.includes(token));
+    console.log('✓ Bootstrap exchange, browser session and CSRF, static SPA serving and path confinement');
+
+    const expired = core.request('core.createBootstrapToken');
+    const now = Date.now;
+    try {
+      Date.now = () => expired.expiresAt;
+      assert.equal((await request('POST', '/api/auth/exchange', { bootstrap_token: expired.token }, {})).status, 401);
+    } finally {
+      Date.now = now;
+    }
+    await checkWarRoom(request, (route) => openConversationStream({ server, origin, token, route }), dataDir);
+    await checkWorkspaceDiff(request);
+  } finally {
+    await core?.close();
+    if (previousWebDir === undefined) delete process.env.AI_HUB_WEB_DIR;
+    else process.env.AI_HUB_WEB_DIR = previousWebDir;
+  }
 }
 
 async function checkMcpStartupBackfill(HubDatabase) {
@@ -1134,13 +1580,20 @@ function checkAtomicDeploy() {
   const initialDeploy = runDeploy();
   assert.equal(initialDeploy.status, 0, initialDeploy.stderr);
   const manifest = fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'));
-  const bundleFiles = fs.readdirSync(path.join(PLUGIN_ROOT, 'dist'));
+  const assertDirEqual = (actualDir, expectedDir) => {
+    const expectedEntries = fs.readdirSync(expectedDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    const actualEntries = fs.readdirSync(actualDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    assert.deepEqual(actualEntries.map((e) => e.name), expectedEntries.map((e) => e.name));
+    for (const entry of expectedEntries) {
+      const aPath = path.join(actualDir, entry.name);
+      const ePath = path.join(expectedDir, entry.name);
+      if (entry.isDirectory()) assertDirEqual(aPath, ePath);
+      else assert.deepEqual(fs.readFileSync(aPath), fs.readFileSync(ePath));
+    }
+  };
   const assertInstalledBundle = () => {
     assert.deepEqual(fs.readFileSync(path.join(target, 'plugin.json')), manifest);
-    assert.deepEqual(fs.readdirSync(path.join(target, 'dist')), bundleFiles);
-    for (const file of bundleFiles) {
-      assert.deepEqual(fs.readFileSync(path.join(target, 'dist', file)), fs.readFileSync(path.join(PLUGIN_ROOT, 'dist', file)));
-    }
+    assertDirEqual(path.join(target, 'dist'), path.join(PLUGIN_ROOT, 'dist'));
     assert.deepEqual(fs.readdirSync(deployDir), ['plugin target']);
   };
   assertInstalledBundle();
@@ -1203,7 +1656,7 @@ function checkReleaseGate() {
   const runCheck = (root) => spawnSync(process.execPath, [path.join(root, 'scripts', 'release-check.mjs')], { encoding: 'utf8' });
   const result = runCheck(REPO_ROOT);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Release checks passed for v3\.0\.0-alpha\.1/);
+  assert.match(result.stdout, /Release checks passed for v3\.0\.0-beta\.1/);
 
   const fixture = path.join(TMP_DIR, 'release-fixture');
   fs.mkdirSync(fixture);
@@ -1234,14 +1687,13 @@ function checkReleaseGate() {
 }
 
 async function runModuleGuards() {
-  const fromBuild = (name) => import(pathToFileURL(path.join(PLUGIN_ROOT, 'dist', `${name}.mjs`)).href);
   const [{ HubDatabase, ConflictError }, configModule,
     { runCodex, runDshInspect, runCodexReview, validateExtraArgs }, { buildSafeChildEnv, redactSecrets },
     { APP_VERSION }, collectors, adapters] =
     await Promise.all(['db', 'config', 'runners', 'security', 'version', 'usage-collectors', 'adapters'].map(fromBuild));
   const { DEFAULT_CONFIG, loadConfig, saveConfig, probeAllClis } = configModule;
   await fromBuild('dispatch');
-  assert.equal(APP_VERSION, '3.0.0-alpha.1');
+  assert.equal(APP_VERSION, '3.0.0-beta.1');
   assert.equal(JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'))).version, APP_VERSION);
   console.log(`✓ Staged plugin v${APP_VERSION} and dispatch module loaded from ${PLUGIN_ROOT}`);
   checkPlatformConfig(configModule);
@@ -1449,24 +1901,9 @@ async function runModuleGuards() {
       assert.equal(JSON.parse(fs.readFileSync(authPath, 'utf8')).token, token);
       assert.equal(fs.statSync(authPath).mode & 0o777, 0o600);
       checkWaitRunWithoutListener(httpDataDir, service.port, token);
-      const request = (method, url, body, headers = { 'x-ai-hub-token': token }) => new Promise((resolve) => {
-        const req = Readable.from(Array.isArray(body) ? body : body ? [JSON.stringify(body)] : []);
-        Object.assign(req, { method, url, headers: { host: '127.0.0.1:29890', ...headers } });
-        const res = {
-          writeHead(status, responseHeaders) { Object.assign(this, { status, headers: responseHeaders }); },
-          end(data, sent) {
-            sent?.();
-            const isJson = this.headers['Content-Type'].startsWith('application/json');
-            resolve({ status: this.status, headers: this.headers, body: isJson ? JSON.parse(data) : data, destroyed: req.destroyed });
-          },
-        };
-        service.server.emit('request', req, res);
-      });
+      const request = simulatedHttpRequest(service.server, '127.0.0.1:29890', token);
       const health = await request('GET', '/health', null, {});
       assert.deepEqual(health.body, { ok: true, service: 'ai-hub', version: APP_VERSION });
-      const page = await request('GET', '/', null, {});
-      assert.equal(page.headers['Set-Cookie'], `ai_hub_session=${token}; HttpOnly; SameSite=Strict; Path=/`);
-      assert.ok(page.body.includes(`<meta name="ai-hub-token" content="${token}"></head>`));
       for (const [method, route] of [['GET', '/api/state'], ['GET', '/api/adapters'], ['GET', '/api/events'], ['POST', '/api/dispatch']]) {
         const denied = await request(method, route, null, {});
         assert.equal(denied.status, 401);
@@ -1481,7 +1918,9 @@ async function runModuleGuards() {
         assert.equal(denied.status, 403);
         assert.deepEqual(denied.body, { error, code: 'FORBIDDEN' });
       }
-      const cookie = { cookie: `other=test; ai_hub_session=${token}` };
+      const login = await request('POST', '/api/auth/login', { token }, {});
+      assert.equal(login.status, 200);
+      const cookie = { cookie: 'other=test; ' + login.headers['Set-Cookie'].split(';', 1)[0] };
       assert.equal((await request('GET', '/api/state', null, cookie)).status, 200);
       assert.equal((await request('POST', '/api/dispatch', {}, cookie)).status, 401);
       const bearer = { authorization: `Bearer ${token}`, origin: 'http://localhost:29890', host: 'localhost' };
@@ -1539,7 +1978,6 @@ async function runModuleGuards() {
       }
       assert.equal((await dispatch('codex_exec', { prompt: 'released', workdir: alias }).promise).status, 'succeeded');
       await checkHttpContractRoutes(request);
-      await checkV3HttpRoutes(request, (input) => httpDb.createAgentJob(input));
       const startedAt = Date.now() - 60_000;
       const usageRun = addHistoricalRun(httpDb, { startedAt, finishedAt: startedAt + 1000 });
       const usageFile = writeDshFixture(DSH_SESSIONS_DIR, usageRun.workdir, 'http-backfill', [
@@ -1651,6 +2089,14 @@ async function checkSharedCore(requestedPort) {
     assert.ok(served.includes(httpUrl));
     assert.ok(served.includes(`PID ${pid}`));
     assert.ok(served.includes('hub-auth.json'));
+    const bootstrapUrl = new URL(served.trim().split(String.fromCharCode(10)).at(-1));
+    assert.equal(bootstrapUrl.origin, httpUrl);
+    assert.match(bootstrapUrl.searchParams.get('bootstrap'), /^[a-f0-9]{64}$/);
+    assert.ok(!served.includes(auth.token));
+    const issued = await liveHttpRequest(httpUrl, auth.token)('POST', '/api/auth/exchange', {
+      bootstrap_token: bootstrapUrl.searchParams.get('bootstrap'),
+    }, {});
+    assert.equal(issued.status, 200);
 
     const headers = { Authorization: `Bearer ${auth.token}` };
     const request = (route, options = {}) => fetch(httpUrl + route, { headers, ...options, signal: AbortSignal.timeout(5000) });
@@ -1754,6 +2200,8 @@ async function runTests() {
   let child;
   try {
     await runModuleGuards();
+    const { saveConfig } = await fromBuild('config');
+    await checkStep2Http(saveConfig);
     fs.mkdirSync(DATA_DIR);
     fs.writeFileSync(path.join(DATA_DIR, 'config.json'), JSON.stringify({
       codex: { bin: mockCodex }, dsh: { bin: mockDsh }, enableHttpServer: !SKIP_HTTP_CHECK,
@@ -1769,7 +2217,7 @@ async function runTests() {
     // 1. Handshake
     const init = await call('initialize', { protocolVersion: '2025-03-26', clientInfo: { name: 'verify', version: '1.0' } });
     assert.equal(init.serverInfo.name, 'ai-hub');
-    assert.equal(init.serverInfo.version, '3.0.0-alpha.1');
+    assert.equal(init.serverInfo.version, '3.0.0-beta.1');
     assert.equal(init.protocolVersion, '2025-03-26');
     for (const protocolVersion of ['2024-11-05', '2025-06-18', '2025-11-25', '2099-01-01', undefined]) {
       const response = await call('initialize', { protocolVersion });
@@ -2039,12 +2487,14 @@ async function runTests() {
       assert.match(auth.token, /^[a-f0-9]{64}$/);
       assert.ok(auth.updatedAt <= Date.now());
       const authHeaders = { Authorization: `Bearer ${auth.token}` };
-      const cookie = `ai_hub_session=${auth.token}`;
+      const login = await liveHttpRequest(baseUrl, auth.token)('POST', '/api/auth/login', { token: auth.token }, {});
+      assert.equal(login.status, 200);
+      const cookie = login.headers['set-cookie'].split(';', 1)[0];
       const get = (route, headers = authHeaders) => fetch(`${baseUrl}${route}`, { headers });
       const healthRes = await get('/health', {});
       assert.equal(healthRes.status, 200);
       assert.equal(healthRes.headers.get('access-control-allow-origin'), null);
-      assert.deepEqual(await healthRes.json(), { ok: true, service: 'ai-hub', version: '3.0.0-alpha.1' });
+      assert.deepEqual(await healthRes.json(), { ok: true, service: 'ai-hub', version: '3.0.0-beta.1' });
       const stateRes = await get('/api/state');
       const stateJson = await stateRes.json();
       assert.equal(stateJson.metrics.totalRuns, 7);
@@ -2063,10 +2513,11 @@ async function runTests() {
       assert.equal((await get('/api/usage?window=30s')).status, 400);
       const pageRes = await get('/', {});
       assert.equal(pageRes.status, 200);
-      assert.equal(pageRes.headers.get('set-cookie'), `${cookie}; HttpOnly; SameSite=Strict; Path=/`);
+      assert.equal(pageRes.headers.get('set-cookie'), null);
       const pageHtml = await pageRes.text();
-      assert.ok(pageHtml.includes('AI 三家数据中台'));
-      assert.ok(pageHtml.includes(`<meta name="ai-hub-token" content="${auth.token}"></head>`));
+      assert.ok(pageHtml.length);
+      assert.ok(!pageHtml.includes(auth.token));
+      assert.doesNotMatch(pageHtml, /<meta[^>]+name=["']ai-hub-token/);
       for (const denied of [
         await get('/api/state', {}),
         await get('/api/state', { Authorization: `Bearer ${'0'.repeat(64)}` }),
@@ -2268,7 +2719,6 @@ async function runTests() {
         return { status: response.status, body: await response.json() };
       };
       await checkHttpContractRoutes(request);
-      await checkV3HttpRoutes(request);
       await checkSharedCore(requestedPort);
       await checkIpcWaitWithoutHttp();
     }

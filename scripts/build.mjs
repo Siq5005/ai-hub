@@ -47,12 +47,27 @@ async function build() {
   const htmlOut = path.join(DIST, 'dashboard.html');
   fs.writeFileSync(htmlOut, html, 'utf8');
 
-  // 2. Copy server modules into dist/
+  // 2. Build React + Tailwind + Vite Command Center web bundle into web/dist -> dist/web
+  const webConfig = path.join(ROOT, 'web', 'vite.config.ts');
+  if (fs.existsSync(webConfig)) {
+    const { build: viteBuild } = await import('vite');
+    await viteBuild({ configFile: webConfig, logLevel: 'warn' });
+  }
+
+  // 3. Copy server modules into dist/
   for (const file of SERVER_FILES) {
     fs.copyFileSync(path.join(SRC, file), path.join(DIST, file));
   }
   fs.chmodSync(path.join(DIST, 'mcp-server.mjs'), 0o755);
   fs.chmodSync(path.join(DIST, 'wait-run.mjs'), 0o755);
+
+  const webOutput = path.join(ROOT, 'web', 'dist');
+  const distWeb = path.join(DIST, 'web');
+  if (fs.existsSync(path.join(webOutput, 'index.html')) &&
+      fs.realpathSync(webOutput) !== (fs.existsSync(distWeb) && fs.realpathSync(distWeb))) {
+    fs.rmSync(distWeb, { recursive: true, force: true });
+    fs.cpSync(webOutput, distWeb, { recursive: true });
+  }
 
   // 3. Stage full plugin bundle locally in build-plugin/
   fs.rmSync(STAGE_PLUGIN, { recursive: true, force: true });
@@ -61,6 +76,9 @@ async function build() {
   fs.mkdirSync(stagedDist, { recursive: true });
   for (const file of PLUGIN_DIST_FILES) {
     fs.copyFileSync(path.join(DIST, file), path.join(stagedDist, file));
+  }
+  if (fs.existsSync(path.join(distWeb, 'index.html'))) {
+    fs.cpSync(distWeb, path.join(stagedDist, 'web'), { recursive: true });
   }
   fs.chmodSync(path.join(STAGE_PLUGIN, 'dist', 'mcp-server.mjs'), 0o755);
   fs.chmodSync(path.join(STAGE_PLUGIN, 'dist', 'wait-run.mjs'), 0o755);

@@ -63,6 +63,10 @@ function countBlockingFindings(text) {
   return matches ? matches.length : 0;
 }
 
+export function isCodexThreadId(value) {
+  return typeof value === 'string' && /^[a-zA-Z0-9][\w.-]{0,127}$/.test(value);
+}
+
 function recordCodexUsage(db, runId, totals, usage) {
   const { input_tokens: input, output_tokens: output } = usage ?? {};
   const hasInput = Number.isSafeInteger(input) && input >= 0;
@@ -479,12 +483,10 @@ export async function runCodex({
     let errPartial = '';
     const usageTotals = {};
     let lastAgentMsg = '';
-    let threadId = isResume ? String(resumeSessionId).trim() : '';
+    let threadId = '';
     let timedOut = false;
     let cancelled = false;
     let spawnFailed = false;
-
-    if (threadId) db.updateRunThreadId(run.id, threadId);
 
     activeProcesses.set(run.id, {
       cancel: () => {
@@ -509,8 +511,8 @@ export async function runCodex({
       try {
         const evt = JSON.parse(trimmed);
         const foundTid = evt.thread_id || evt.thread?.id || evt.session_id;
-        if (foundTid && !threadId) {
-          threadId = String(foundTid);
+        if (!threadId && isCodexThreadId(foundTid)) {
+          threadId = foundTid;
           db.updateRunThreadId(run.id, threadId);
         }
         recordCodexUsage(db, run.id, usageTotals, evt.usage);
@@ -616,6 +618,7 @@ export async function runCodexReview({
   baseBranch = '',
   commitSha = '',
   targetPaths = [],
+  resumeSessionId = '',
   blindMode = false,
   highRisk = false,
   timeoutSec,
@@ -624,6 +627,7 @@ export async function runCodexReview({
   source,
 }) {
   workdir = resolveWorkdir(workdir);
+  const resumeId = blindMode ? '' : String(resumeSessionId ?? '').trim();
   const extraArgs = validateExtraArgs('codex', config.codex.extraArgs);
   const isFileReview = scope === 'files' || (Array.isArray(targetPaths) && targetPaths.length > 0);
   const effectiveTimeout = Number(timeoutSec) || config.codex.planTimeoutSec || 600;
@@ -688,6 +692,10 @@ export async function runCodexReview({
     Array.isArray(targetPaths) && targetPaths.length > 0
       ? `\n重点评审目标（请逐一通读核查）：\n${targetPaths.map((p) => `- ${p}`).join('\n')}`
       : '';
+  const resumeScope = resumeId && !isFileReview
+    ? scope === 'base' && baseBranch ? `评审相对于基线 ${baseBranch} 的变更。`
+      : scope === 'commit' && commitSha ? `评审提交 ${commitSha} 的变更。` : '评审工作区的未提交变更。'
+    : '';
   const reviewPrompt = [
     blindMode
       ? '【双盲独立评审模式（严格只读，互相不可见，严禁修改任何文件）】你正在与另一位独立评审者并行盲审同一对象，双方互不可见彼此的审查过程与结论。请完全基于源码/文档客观事实独立判断，输出你自己的完整评审清单。'
@@ -702,6 +710,7 @@ export async function runCodexReview({
     '对每条问题请附带精确文件路径/章节与行号、复现链路或客观依据，以及建议补充的「机械检查/守卫测试」以防同类错误再犯。',
     '最后一行明确输出结论：PASS 或 BLOCKED。',
     targetHint,
+    resumeScope,
     prompt ? `\n评审范围与背景：\n${prompt}` : '',
   ]
     .filter(Boolean)
@@ -709,13 +718,14 @@ export async function runCodexReview({
 
   let args;
   let logCmd;
-  if (isFileReview) {
+  if (resumeId || isFileReview) {
     args = [
       'exec',
       '-C',
       workdir,
       '--sandbox',
       'read-only',
+      ...(resumeId ? ['resume'] : []),
       '--skip-git-repo-check',
       '--json',
       '-o',
@@ -723,7 +733,7 @@ export async function runCodexReview({
       '-c',
       `model_reasoning_effort="${highRisk ? 'xhigh' : 'high'}"`,
     ];
-    logCmd = `${probe.resolvedPath} exec -C ${workdir} --sandbox read-only --skip-git-repo-check --json (files/${blindMode ? 'blind' : 'review'}/${highRisk ? 'xhigh' : 'high'})`;
+    logCmd = `${probe.resolvedPath} exec -C ${workdir} --sandbox read-only ${resumeId ? 'resume ' : ''}--skip-git-repo-check --json (${isFileReview ? 'files' : scope}/${blindMode ? 'blind' : 'review'}/${highRisk ? 'xhigh' : 'high'})`;
   } else {
     args = ['exec', '--sandbox', 'read-only', 'review', '--skip-git-repo-check', '--json', '-o', outFile];
     if (scope === 'base' && baseBranch) {
@@ -736,7 +746,9 @@ export async function runCodexReview({
     args.push('-c', `model_reasoning_effort="${highRisk ? 'xhigh' : 'high'}"`);
     logCmd = `${probe.resolvedPath} exec review --json ${scope === 'base' ? `--base ${baseBranch}` : scope === 'commit' ? `--commit ${commitSha}` : '--uncommitted'} (${blindMode ? 'blind/' : ''}${highRisk ? 'xhigh' : 'high'})`;
   }
-  args.push(...extraArgs, '--', reviewPrompt);
+  args.push(...extraArgs, '--');
+  if (resumeId) args.push(resumeId);
+  args.push(reviewPrompt);
 
   db.appendLog(run.id, 'system', `执行: ${logCmd}`);
 
@@ -782,8 +794,8 @@ export async function runCodexReview({
       try {
         const evt = JSON.parse(trimmed);
         const foundTid = evt.thread_id || evt.thread?.id || evt.session_id;
-        if (foundTid && !threadId) {
-          threadId = String(foundTid);
+        if (!threadId && isCodexThreadId(foundTid)) {
+          threadId = foundTid;
           db.updateRunThreadId(run.id, threadId);
         }
         recordCodexUsage(db, run.id, usageTotals, evt.usage);

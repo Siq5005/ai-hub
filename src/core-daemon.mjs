@@ -5,11 +5,39 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { getAdapterDescriptors, PERSONA_PRESETS } from './adapters.mjs';
 import { loadConfig, probeAllClis, resolveDataDir, saveConfig } from './config.mjs';
-import { HubDatabase, SessionInputError, USAGE_WINDOWS } from './db.mjs';
+import { HubDatabase, SessionInputError, TERMINAL_JOB_STATES, USAGE_WINDOWS } from './db.mjs';
 import { createDispatcher, DispatchError } from './dispatch.mjs';
 import { startHttpServer } from './http-server.mjs';
 import { canonicalizeDataDir, PROTOCOL_VERSION, SOCKET_UNAVAILABLE_EXIT, startIpcServer } from './ipc.mjs';
-import { killRun } from './runners.mjs';
+import { isCodexThreadId, killRun } from './runners.mjs';
+
+const TURN_MODES = ['chat', 'inspect', 'plan', 'exec', 'review', 'blind_plan', 'blind_review'];
+const TARGETS = ['codex', 'dsh'];
+
+function turnOptions(input, conversation) {
+  const { mode = 'chat', targets, resume = true, use_worktree = false, high_risk = false } = input;
+  if (!TURN_MODES.includes(mode)) throw new SessionInputError('Invalid turn mode');
+  for (const [key, value] of Object.entries({ resume, use_worktree, high_risk })) {
+    if (typeof value !== 'boolean') throw new SessionInputError(key + ' must be a boolean');
+  }
+  if (targets !== undefined && (!Array.isArray(targets) || !targets.length ||
+      targets.some((target) => !TARGETS.includes(target)) || new Set(targets).size !== targets.length)) {
+    throw new SessionInputError('targets must contain distinct codex or dsh entries');
+  }
+  const mentions = new Set([...input.prompt.matchAll(/(?<![\w@])@(codex|dsh|all)(?![\w-])/gi)]
+    .map((match) => match[1].toLowerCase()));
+  const inferred = TARGETS.filter((target) => mentions.has(target) || mentions.has('all'));
+  const lead = TARGETS.includes(conversation.lead_adapter_id) ? conversation.lead_adapter_id : 'codex';
+  return { mode, targets: targets ?? (inferred.length ? inferred : mode.startsWith('blind_') ? TARGETS : [lead]),
+    explicitTargets: targets !== undefined, resume, use_worktree, high_risk };
+}
+
+function jobAction(target, mode) {
+  if (target === 'dsh') return 'dsh_inspect';
+  if (mode === 'review' || mode === 'blind_review') return 'codex_review';
+  if (['inspect', 'plan', 'blind_plan'].includes(mode)) return 'codex_plan';
+  return 'codex_exec';
+}
 
 export function getDashboardHtmlPath() {
   const candidates = [
@@ -32,6 +60,8 @@ export async function startCore({ dataDir, httpPort, useSocket = true }) {
   }
 
   const pendingRuns = new Map();
+  const pendingJobs = new Set();
+  const jobsByRun = new Map();
   const waiters = new Map();
   const controller = new AbortController();
   let ipc;
@@ -76,10 +106,92 @@ export async function startCore({ dataDir, httpPort, useSocket = true }) {
     return task;
   };
 
+  const jobEvent = (job, type, payload, logId) => db.appendConversationEvent({
+    conversation_id: job.conversation_id, turn_id: job.turn_id, job_id: job.id,
+    run_id: job.run_id, type, payload, log_id: logId,
+  });
+  const onRunLog = ({ runId, id, stream, line }) => {
+    const binding = jobsByRun.get(runId);
+    if (binding) jobEvent(binding.job, 'log.append', { log_id: id, stream, preview: line.slice(0, 500) }, id);
+  };
+  const reportUsage = (binding, run) => {
+    if (run.usage_state !== 'reported') return;
+    const totals = { tokens_in: run.tokens_in, tokens_out: run.tokens_out };
+    if (binding.usage?.tokens_in === totals.tokens_in && binding.usage?.tokens_out === totals.tokens_out) return;
+    jobEvent(binding.job, 'usage.reported', totals);
+    binding.usage = totals;
+  };
+  const onStateChanged = ({ reason, runId }) => {
+    if (reason !== 'tokens_updated' || !jobsByRun.has(runId)) return;
+    reportUsage(jobsByRun.get(runId), db.getRun(runId));
+  };
   const onRunFinished = (run) => {
+    const binding = jobsByRun.get(run.id);
+    if (binding) {
+      reportUsage(binding, run);
+      const session = isCodexThreadId(run.thread_id) ? binding.session : undefined;
+      db.finishAgentJob(binding.job.id, { run, session });
+      jobsByRun.delete(run.id);
+    }
     for (const resolve of waiters.get(run.id) ?? []) resolve(run);
     ipc?.notify('run_finished', run);
   };
+
+  function submitTurn(input, source = 'mcp') {
+    if (!input || typeof input.conversation_id !== 'string' || !input.conversation_id.trim() ||
+        typeof input.prompt !== 'string' || !input.prompt.trim()) {
+      throw new SessionInputError('conversation_id and prompt must be non-empty strings');
+    }
+    const conversation = db.getConversationRecord(input.conversation_id);
+    if (!conversation) throw new SessionInputError('Conversation not found', 404);
+    const workspace = db.getWorkspace(conversation.workspace_id);
+    if (!workspace) throw new SessionInputError('Workspace not found', 404);
+    const { profile_key } = JSON.parse(conversation.lead_config_json);
+    const options = turnOptions(input, conversation);
+    const { mode } = options;
+    const blind = mode.startsWith('blind_');
+    const jobs = options.targets.map((target) => ({
+      agent_id: target, adapter_id: target, action: jobAction(target, mode),
+      role: blind ? 'blind' : target === conversation.lead_adapter_id ? 'lead' : 'worker',
+    }));
+    const result = db.submitTurn(input, { jobs, options });
+    if (result.duplicate) return result;
+    result.jobs = result.jobs.map((job) => {
+      const session = job.adapter_id === 'codex' && !blind ? {
+        conversation_id: conversation.id, workspace_id: conversation.workspace_id, agent_slot: job.role,
+        adapter_id: job.adapter_id, profile_key: typeof profile_key === 'string' ? profile_key : '',
+        permission_level: job.action === 'codex_exec' ? 'workspace-write' : 'read-only',
+      } : undefined;
+      try {
+        const existing = session && options.resume ? db.getAdapterSession(session) : null;
+        const resumeId = existing?.status === 'active' && isCodexThreadId(existing.native_session_id)
+          ? existing.native_session_id : undefined;
+        const task = dispatch(job.action, {
+          prompt: input.prompt, workdir: workspace.root_path, blind_mode: blind, high_risk: options.high_risk,
+          use_worktree: options.use_worktree, check_type: mode === 'review' || mode === 'blind_review' ? 'review' : 'scout',
+          resume_session_id: resumeId,
+        }, {
+          source,
+          onRunCreated: (run) => {
+            jobsByRun.set(run.id, { job: db.startAgentJob(job.id, run), session });
+          },
+        });
+        const pending = task.promise.then(
+          (run) => {
+            if (!TERMINAL_JOB_STATES.includes(db.getAgentJob(job.id).status)) db.finishAgentJob(job.id, { run });
+          },
+          (err) => db.finishAgentJob(job.id, { summary: err.message }),
+        );
+        pendingJobs.add(pending);
+        const remove = () => pendingJobs.delete(pending);
+        pending.then(remove, (err) => { remove(); reportError(err); });
+      } catch (err) {
+        return db.finishAgentJob(job.id, { summary: err.message });
+      }
+      return db.getAgentJob(job.id);
+    });
+    return { ...result, turn: db.getTurn(result.turn.id) };
+  }
 
   function waitRun(runId, signal) {
     if (typeof runId !== 'string' || !runId) throw new DispatchError('run_id is required');
@@ -111,13 +223,17 @@ export async function startCore({ dataDir, httpPort, useSocket = true }) {
     if (typeof id !== 'string' || !id) throw new SessionInputError('id is required');
     const job = db.getAgentJob(id);
     if (!job) throw new SessionInputError('Job not found', 404);
-    if (['succeeded', 'failed', 'timeout', 'cancelled'].includes(job.status)) return job;
+    if (TERMINAL_JOB_STATES.includes(job.status)) return job;
     if (job.run_id && killRun(db, job.run_id).killed) await waitRun(job.run_id, signal);
     return db.cancelAgentJob(id);
   }
 
   const methods = new Map([
     ['core.hello', hello],
+    ['core.createBootstrapToken', () => {
+      if (!http?.port) throw new DispatchError(httpError || 'HTTP is unavailable', 503);
+      return http.createBootstrapToken();
+    }],
     ['core.getSnapshot', snapshot],
     ['core.getSummary', snapshot],
     ['core.getUsage', (args) => {
@@ -181,7 +297,8 @@ export async function startCore({ dataDir, httpPort, useSocket = true }) {
     ['core.createConversation', (args) => db.createConversation(args)],
     ['core.listConversations', (args) => db.listConversations(args)],
     ['core.getConversation', ({ id }) => db.getConversation(id)],
-    ['core.submitTurn', (args) => db.submitTurn(args)],
+    ['core.updateConversation', ({ id, ...changes }) => db.updateConversation(id, changes)],
+    ['core.submitTurn', (args) => submitTurn(args)],
     ['core.cancelJob', ({ id }) => cancelJob(id)],
     ['core.listConversationEvents', ({ conversation_id, afterSeq, limit }) =>
       db.listConversationEvents(conversation_id, { afterSeq, limit })],
@@ -204,11 +321,11 @@ export async function startCore({ dataDir, httpPort, useSocket = true }) {
       process.off('SIGINT', onSignal);
       process.off('SIGTERM', onSignal);
       const transports = Promise.allSettled([ipc?.close(), http?.close()]);
-      db.off('run_finished', onRunFinished);
       cancelBackfill();
       try {
         for (const runId of pendingRuns.keys()) killRun(db, runId);
         await Promise.allSettled(pendingRuns.values());
+        await Promise.allSettled(pendingJobs);
         const results = await transports;
         for (const result of results) {
           if (result.status === 'rejected') throw result.reason;
@@ -228,11 +345,14 @@ export async function startCore({ dataDir, httpPort, useSocket = true }) {
   const cancelBackfill = () => clearImmediate(backfill);
   try {
     db.syncModelLabels(config);
+    db.recoverAgentJobs();
+    db.on('run_log', onRunLog);
+    db.on('state_changed', onStateChanged);
     db.on('run_finished', onRunFinished);
     if (config.enableHttpServer) {
       http = await startHttpServer({
         db, dataDir: canonicalDataDir, getConfig: () => config, setConfig: (updated) => { config = updated; },
-        getDashboardHtmlPath, dispatch, cancelJob,
+        getDashboardHtmlPath, dispatch, cancelJob, submitTurn: (input) => submitTurn(input, 'http'),
       });
       httpError = http.error;
     } else {

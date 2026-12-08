@@ -21,7 +21,7 @@ export function createDispatcher({ db, getConfig }) {
   const active = { codex: 0, dsh: 0 };
   const writeLocks = new Set();
 
-  return function dispatch(kind, args, { allowEmptyPrompt = false, source = 'mcp' } = {}) {
+  return function dispatch(kind, args, { allowEmptyPrompt = false, source = 'mcp', onRunCreated } = {}) {
     const runner = runners.get(kind);
     if (!runner) throw new DispatchError(`未知派单类型（kind）：${typeof kind === 'string' ? kind : '(缺失或非字符串)'}`);
     if (!args || typeof args !== 'object' || Array.isArray(args)) throw new DispatchError('派单参数必须是对象');
@@ -74,7 +74,10 @@ export function createDispatcher({ db, getConfig }) {
       commitSha: args.commitSha ?? args.commit_sha,
       highRisk: Boolean(args.highRisk ?? args.high_risk),
       useWorktree,
-      onRunCreated: (created) => { run = created; },
+      onRunCreated: (created) => {
+        run = created;
+        onRunCreated?.(created);
+      },
     }).catch((err) => {
       if (!run) throw err;
       return db.finishRun(run.id, { status: 'failed', exitCode: 1, errorText: err.message, summary: err.message });

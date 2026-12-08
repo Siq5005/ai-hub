@@ -1,6 +1,6 @@
 {
   "name": "ai-hub",
-  "version": "3.0.0-alpha.1",
+  "version": "3.0.0-beta.1",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -15,9 +15,32 @@
   },
   "type": "module",
   "description": "Local multi-CLI AI Orchestrator & Real-time Data Hub (Antigravity + Codex + DSH)",
-  "keywords": ["mcp", "mcp-app", "ai-orchestration", "antigravity", "codex", "deepseek"],
-  "bin": { "ai-hub": "./bin/ai-hub.mjs" },
-  "files": ["bin/", "dist/", "src/", "scripts/", "plugin/", "config.example.json", "README.md", "README.zh-CN.md", "LICENSE"],
+  "keywords": [
+    "mcp",
+    "mcp-app",
+    "ai-orchestration",
+    "antigravity",
+    "codex",
+    "deepseek"
+  ],
+  "bin": {
+    "ai-hub": "./bin/ai-hub.mjs"
+  },
+  "files": [
+    "bin/",
+    "dist/",
+    "src/",
+    "web/index.html",
+    "web/vite.config.ts",
+    "web/tsconfig.json",
+    "web/src/",
+    "scripts/",
+    "plugin/",
+    "config.example.json",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
   "scripts": {
     "build": "node scripts/build.mjs",
     "prepack": "npm run build",
@@ -28,9 +51,19 @@
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "lucide-react": "^1.89.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "esbuild": "^0.25.0"
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "esbuild": "^0.28.2",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
   }
 }
