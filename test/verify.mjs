@@ -2239,7 +2239,7 @@ function checkReleaseGate() {
   const runCheck = (root) => spawnSync(process.execPath, [path.join(root, 'scripts', 'release-check.mjs')], { encoding: 'utf8' });
   const result = runCheck(REPO_ROOT);
   assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Release checks passed for v3\.0\.0/);
+  assert.match(result.stdout, /Release checks passed for v3\.0\.1/);
 
   const fixture = path.join(TMP_DIR, 'release-fixture');
   fs.mkdirSync(fixture);
@@ -2277,7 +2277,7 @@ async function runModuleGuards() {
     await Promise.all(['db', 'config', 'runners', 'security', 'version', 'usage-collectors', 'adapters'].map(fromBuild));
   const { DEFAULT_CONFIG, loadConfig, saveConfig, probeAllClis } = configModule;
   await fromBuild('dispatch');
-  assert.equal(APP_VERSION, '3.0.0');
+  assert.equal(APP_VERSION, '3.0.1');
   assert.equal(JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'plugin.json'))).version, APP_VERSION);
   console.log(`✓ Staged plugin v${APP_VERSION} and dispatch module loaded from ${PLUGIN_ROOT}`);
   checkPlatformConfig(configModule);
@@ -2866,7 +2866,7 @@ async function runTests() {
     // 1. Handshake
     const init = await call('initialize', { protocolVersion: '2025-03-26', clientInfo: { name: 'verify', version: '1.0' } });
     assert.equal(init.serverInfo.name, 'ai-hub');
-    assert.equal(init.serverInfo.version, '3.0.0');
+    assert.equal(init.serverInfo.version, '3.0.1');
     assert.equal(init.protocolVersion, '2025-03-26');
     for (const protocolVersion of ['2024-11-05', '2025-06-18', '2025-11-25', '2099-01-01', undefined]) {
       const response = await call('initialize', { protocolVersion });
@@ -3147,7 +3147,7 @@ async function runTests() {
       const healthRes = await get('/health', {});
       assert.equal(healthRes.status, 200);
       assert.equal(healthRes.headers.get('access-control-allow-origin'), null);
-      assert.deepEqual(await healthRes.json(), { ok: true, service: 'ai-hub', version: '3.0.0' });
+      assert.deepEqual(await healthRes.json(), { ok: true, service: 'ai-hub', version: '3.0.1' });
       const stateRes = await get('/api/state');
       const stateJson = await stateRes.json();
       assert.equal(stateJson.metrics.totalRuns, 7);
@@ -3419,7 +3419,59 @@ async function runTests() {
     const explicit = (await tool('hub_sync_agent_status', { status: 'idle', tokens_in: 0 })).structuredContent.run;
     assert.deepEqual([explicit.id, explicit.status, explicit.usage_state, explicit.tokens_in, explicit.tokens_out],
       [explicitRun.id, 'succeeded', 'reported', 0, 0]);
-    console.log('✓ MCP Antigravity transcript collection, explicit zero precedence and token validation');
+
+    // Guard 1: Switching tasks directly without idle must still capture Antigravity usage on the superseded run
+    const switchBrain = path.join(TMP_DIR, 'antigravity-switch-brain');
+    fs.mkdirSync(switchBrain, { recursive: true });
+    const switchRunA = (await tool('hub_sync_agent_status', {
+      status: 'planning', current_task: 'Switch Task A',
+    })).structuredContent.run;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    writeAntigravityFixture(ANTIGRAVITY_BRAIN_DIR, 'mcp-switch', [antigravityTurn(switchRunA.started_at + 5, 40, 60, 12)]);
+    const switchRunB = (await tool('hub_sync_agent_status', {
+      status: 'running', current_task: 'Switch Task B',
+    })).structuredContent.run;
+    assert.notEqual(switchRunB.id, switchRunA.id);
+    const closedA = (await tool('app_get_run_logs', { run_id: switchRunA.id })).structuredContent.run;
+    assert.equal(closedA.status, 'succeeded');
+    assert.equal(closedA.usage_state, 'reported');
+    assert.ok(closedA.tokens_in >= 100 && closedA.tokens_out >= 12,
+      `Superseded Antigravity run must collect transcript usage, got ${closedA.tokens_in}/${closedA.tokens_out}`);
+    await tool('hub_sync_agent_status', { status: 'idle', notes: 'Done switch test' });
+
+    // Guard 2: Late-flushed transcript.jsonl is automatically recovered by delayed backfill without manual trigger
+    const lateDir = path.join(TMP_DIR, 'late-backfill-core');
+    const lateBrain = path.join(TMP_DIR, 'late-backfill-brain');
+    fs.mkdirSync(lateDir, { recursive: true });
+    fs.mkdirSync(lateBrain, { recursive: true });
+    const prevBrainEnv = process.env.AI_HUB_ANTIGRAVITY_BRAIN_DIR;
+    const prevDelayEnv = process.env.AI_HUB_BACKFILL_DELAY_MS;
+    process.env.AI_HUB_ANTIGRAVITY_BRAIN_DIR = lateBrain;
+    process.env.AI_HUB_BACKFILL_DELAY_MS = '80';
+    const { startCore } = await fromBuild('core-daemon');
+    let lateCore;
+    try {
+      lateCore = await startCore({ dataDir: lateDir, useSocket: false });
+      const started = await lateCore.request('core.syncAgentStatus', { status: 'running', current_task: 'Late flush task' });
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      const ended = await lateCore.request('core.syncAgentStatus', { status: 'idle', notes: 'Ended before flush' });
+      assert.equal(ended.run.usage_state, 'unknown');
+      writeAntigravityFixture(lateBrain, 'late-conv', [antigravityTurn(ended.run.finished_at + 1000, 77, 23, 19)]);
+      const deadline = Date.now() + 2000;
+      let detail = await lateCore.request('core.getRunDetail', { run_id: started.run.id });
+      while (detail.run.usage_state !== 'reported' && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        detail = await lateCore.request('core.getRunDetail', { run_id: started.run.id });
+      }
+      assert.deepEqual([detail.run.usage_state, detail.run.tokens_in, detail.run.tokens_out], ['reported', 100, 19]);
+    } finally {
+      await lateCore?.close();
+      if (prevBrainEnv === undefined) delete process.env.AI_HUB_ANTIGRAVITY_BRAIN_DIR;
+      else process.env.AI_HUB_ANTIGRAVITY_BRAIN_DIR = prevBrainEnv;
+      if (prevDelayEnv === undefined) delete process.env.AI_HUB_BACKFILL_DELAY_MS;
+      else process.env.AI_HUB_BACKFILL_DELAY_MS = prevDelayEnv;
+    }
+    console.log('✓ MCP Antigravity transcript collection, task-switch capture, delayed backfill and token validation');
 
     await checkMcpAdapterDispatch(call);
     console.log(SKIP_HTTP_CHECK

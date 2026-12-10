@@ -144,6 +144,25 @@ export async function startCore({ dataDir, httpPort, useSocket = true }) {
     if (reason !== 'tokens_updated' || !jobsByRun.has(runId)) return;
     reportUsage(jobsByRun.get(runId), db.getRun(runId));
   };
+  let backfill;
+  let delayedBackfill;
+  const rawBackfillDelay = Number(process.env.AI_HUB_BACKFILL_DELAY_MS);
+  const delayedBackfillMs = Number.isFinite(rawBackfillDelay) && rawBackfillDelay >= 0 ? rawBackfillDelay : 5500;
+  function scheduleDelayedBackfill() {
+    if (controller.signal.aborted) return;
+    if (delayedBackfill) clearTimeout(delayedBackfill);
+    delayedBackfill = setTimeout(() => {
+      delayedBackfill = null;
+      if (controller.signal.aborted) return;
+      try {
+        db.backfillHistoricalUsage();
+      } catch (err) {
+        process.stderr.write(`[ai-hub] Delayed usage backfill failed: ${err.message}\n`);
+      }
+    }, delayedBackfillMs);
+    delayedBackfill.unref?.();
+  }
+
   const onRunFinished = (run) => {
     const binding = jobsByRun.get(run.id);
     if (binding) {
@@ -151,6 +170,10 @@ export async function startCore({ dataDir, httpPort, useSocket = true }) {
       const session = isValidSessionId(run.thread_id) ? binding.session : undefined;
       db.finishAgentJob(binding.job.id, { run, session });
       jobsByRun.delete(run.id);
+    }
+    if (run.usage_state === 'unknown' && run.execution_kind !== 'demo'
+        && (run.agent_id === 'antigravity' || run.agent_id === 'dsh')) {
+      scheduleDelayedBackfill();
     }
     for (const resolve of waiters.get(run.id) ?? []) resolve(run);
     ipc?.notify('run_finished', run);
@@ -363,8 +386,13 @@ export async function startCore({ dataDir, httpPort, useSocket = true }) {
     close().catch(reportError);
   }
 
-  let backfill;
-  const cancelBackfill = () => clearImmediate(backfill);
+  const cancelBackfill = () => {
+    clearImmediate(backfill);
+    if (delayedBackfill) {
+      clearTimeout(delayedBackfill);
+      delayedBackfill = null;
+    }
+  };
   try {
     db.syncModelLabels(config);
     db.recoverAgentJobs();

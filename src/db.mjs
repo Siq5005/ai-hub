@@ -505,9 +505,12 @@ export class HubDatabase extends EventEmitter {
       }
 
       if (activeRun) {
+        const prevUsage = collectAntigravityUsage({ startedAt: activeRun.started_at, finishedAt: Date.now() });
         this.appendLog(activeRun.id, 'system', `✅ 阶段收口，切换至下一任务：${taskTitle}`);
         this.finishRun(activeRun.id, {
           status: 'succeeded',
+          tokensIn: prevUsage?.tokensIn,
+          tokensOut: prevUsage?.tokensOut,
           exitCode: 0,
           readonlyOk: 1,
           summary: `已完成并切换至：${taskTitle}`,

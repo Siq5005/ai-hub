@@ -1,7 +1,7 @@
 {
   "name": "ai-hub",
   "displayName": "AI 三家数据中台",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "description": "Local multi-Agent Command Center & MCP Orchestrator with unified War Room UI, pluggable CLI adapters (Codex, DSH, Claude Code, Gemini CLI, Custom), double-blind planning/review, and real-time token telemetry.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
